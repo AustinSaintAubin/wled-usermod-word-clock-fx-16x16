@@ -176,7 +176,7 @@ default `USERMOD_ID_UNSPECIFIED`.) See the WLED docs:
    custom_usermods = https://github.com/AustinSaintAubin/wled-usermod-word-clock-fx-16x16.git#main
    ```
    PlatformIO fetches it automatically — no manual copy and no git submodule needed. The `wled-`
-   library name is auto-recognized as a usermod. Pin a release with `#v1.7.0` instead of `#main`
+   library name is auto-recognized as a usermod. Pin a release with `#v1.8.0` instead of `#main`
    if you prefer a fixed version. For local development you can instead point at a checkout:
    `custom_usermods = symlink:///absolute/path/to/wled-usermod-word-clock-fx-16x16`.
 3. Build & flash for your ESP32 (Wemos Lolin32).
@@ -269,7 +269,8 @@ the whole matrix (e.g. an 11×10 face padded into a 12×12 matrix), frame it wit
 `PAST`/`TO` around the half hour, `A QUARTER` at :15/:45, `TWENTY FIVE` as TWENTY+FIVE.
 **Minute dots** (Corner Buttons & LEDs section, on by default) show the floored-off 1–4 minutes
 on the corner LEDs, sweeping clockwise from a corner you pick; they light on 5-minute layouts
-only (an exact-minute face already says it).
+only (an exact-minute face already says it). They can use a fixed colour or **follow the
+effect's own colour/palette**.
 
 > Upgrading from v1.3.0: the saved numeric layout setting migrates automatically, and an
 > existing `/wordclock.json` custom face is renamed to `/wcfx-custom.json` at boot.
@@ -409,6 +410,8 @@ Setup:
      `RRGGBBWW` for the W channel; a leading `#` is accepted) and **Bright (0-255)**
      (WLED's brightness scale; 255 = the colour exactly as entered, 0 = off). The two are
      independent, so you can flash a bright press over dim ambient dots.
+     The dots row also has **Use FX color** — see *Minute dots* below. It's dots-only: a press
+     always uses its own colour, so it still reads distinctly from the face.
    - `Dots start at` — which corner the minute dots count from (see *Minute dots* below).
    - A **corner table** with one row per corner (**Top-Left, Top-Right, Bottom-Left,
      Bottom-Right**): set each corner's **button index** (WLED button number, −1 = off) and
@@ -435,6 +438,15 @@ Bottom-Left LED indices). Dots use the `Minute dots` colour and brightness, and 
 while the Word Clock FX effect is active **on a 5-minute layout** (they're suppressed on
 exact-minute faces, which already spell the minute out). A held corner button still overrides
 its dot.
+
+Tick **Use FX color** and the dots take the running effect's own lit-word colour instead of the
+hex — change the clock's colour or palette in the UI (or via a preset) and the dots follow, with
+no settings edit. The hex field dims but is kept as the fallback for when you untick it.
+`Bright` still applies, so dots can sit dimmer than the face. With a palette selected the
+effect's colour varies across the face, so **each dot samples the palette at its own corner**
+(the top dots take the start of the gradient, the bottom dots the end); with `Colors only` all
+four are simply the segment's first colour. Note the dots follow the colour, not the segment's
+opacity.
 
 ---
 

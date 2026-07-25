@@ -139,12 +139,18 @@ In file order:
   clockwise corner ring rotated to start at `dotStart` — **not** `cbLed[]` order, which is
   stored TL,TR,BL,BR. Dots and press feedback have separate colours/brightnesses
   (`cornerColor`/`dotBright` vs `pressColor`/`pressBright`); the LED "Test" is always full
-  white so a dimmed colour can't make a correctly-wired pixel look dead.
+  white so a dimmed colour can't make a correctly-wired pixel look dead. With `dotUseFx` the
+  dots instead read `wcfx_fxCorner[4]` — the effect's lit-word colour sampled at the four face
+  corners (TL,TR,BL,BR), mirrored **out** of `mode_word_clock_fx()` each frame. That direction
+  is forced: the overlay runs after all segments are serviced, so there's no valid `SEGMENT`
+  (no `color_from_palette`) and `SEGCOLOR()` there reads whichever segment was serviced last.
+  Press feedback deliberately never follows the effect.
 - **`addToConfig` / `readFromConfig`** — settings; temperature bands are clamped monotonic
   (cold ≤ cool ≤ warm) on load. Brightness is baked into the cached `uint32_t` colours via
   `color_fade()` at read time, so the draw path does no per-frame scaling — anything that
-  changes a `*ColorHex` or `*Bright` must redo both. Configs predating the colour split
-  (< v1.7.0) seed `pressColor` from `cornerColor`.
+  changes a `*ColorHex` or `*Bright` must redo both. One exception: the `dotUseFx` path has no
+  cached colour to bake into, so it applies `dotBright` per dot at draw time. Configs predating
+  the colour split (< v1.7.0) seed `pressColor` from `cornerColor`.
 - **`appendConfigData()`** — builds the whole settings UI by injecting JS/CSS via `oappend(F(…))`.
 - **`WCFX_DEFAULT_TRANSITION_MS`** build flag (optional) re-applies the boot transition time.
 

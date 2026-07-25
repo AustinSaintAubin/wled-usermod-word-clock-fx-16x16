@@ -10,7 +10,7 @@
 /*
  * Word Clock FX - RGBW matrix word clock as a WLED Effect (English, selectable layouts).
  *
- * Version : 1.7.0
+ * Version : 1.8.0
  * Updated : 2026-07-24
  * Author  : Austin St. Aubin <austinsaintaubin@gmail.com>
  * Note    : Developed with AI assistance; validated by building against WLED.
@@ -41,7 +41,7 @@
  * Temperature can also be pushed via the JSON API ({"WordClockFx":{"temp":N}}).
  */
 
-#define WCFX_VERSION "1.7.0"   // usermod_word_clock_fx
+#define WCFX_VERSION "1.8.0"   // usermod_word_clock_fx
 
 // ---- Layouts --------------------------------------------------------------------
 // A layout = grid dimensions + grammar style + a role-tagged word table. A word is a
@@ -112,6 +112,11 @@ static bool    wcfx_showTemp   = false;   // light a temperature word (if the la
 static uint8_t wcfx_tempBand   = 0;       // 0 none, 1 COLD, 2 COOL, 3 WARM, 4 HOT
 static const WcfxLayout *wcfx_layout    = &WCFX_LAYOUT_EMPTY;  // active layout
 static uint8_t           wcfx_layoutGen = 0;  // bumped on layout change -> effect rebuilds
+// Lit-word colour sampled at the four face corners (TL,TR,BL,BR — cbLed[] order), mirrored
+// out of the effect each frame so the corner minute dots can match the face. This runs the
+// other way (effect -> usermod): handleOverlayDraw has no SEGMENT context, so it can't sample
+// the palette itself. White until the effect first renders, so a dot can't come out black.
+static uint32_t wcfx_fxCorner[4] = { 0xFFFFFFUL, 0xFFFFFFUL, 0xFFFFFFUL, 0xFFFFFFUL };
 
 // OR one word's cells into the row bitmask (bit x of row y == cell lit).
 static inline void wcSet(WcfxRow *mask, const WcfxLayout &L, const WcfxLayoutWord &w) {
@@ -272,6 +277,18 @@ void mode_word_clock_fx(void) {
   const uint8_t bg = SEGMENT.intensity;            // "Background" dim level (0 = off)
   const int span = (cols * rows) > 0 ? (cols * rows) : 1;
 
+  // Mirror the lit-word colour at the four face corners out for the usermod's minute dots,
+  // using the same palette index formula as the pixel loop below so a dot matches the face
+  // beside it. Without a palette all four collapse to the one segment colour.
+  {
+    const int cx = (cols > 0) ? cols - 1 : 0, cy = (rows > 0) ? rows - 1 : 0;
+    const int idx[4] = { 0, cx, cy * cols, cy * cols + cx };   // TL, TR, BL, BR
+    for (int i = 0; i < 4; i++)
+      wcfx_fxCorner[i] = usePalette
+        ? SEGMENT.color_from_palette((uint16_t)(idx[i] * 255 / span), true, false, 0)
+        : SEGCOLOR(0);
+  }
+
   // The layout draws from the segment's top-left; frame it with the segment's 2D bounds.
   for (int y = 0; y < rows; y++) {
     const WcfxRow curRow  = (y < WCFX_MAX_H) ? rt.cur[y]  : 0;
@@ -400,6 +417,11 @@ class WordClockFxUsermod : public Usermod {
     String   cornerColorHex = "FFFFFF";           // dot colour, RRGGBB or RRGGBBWW
     uint8_t  dotBright = 255;
     uint32_t cornerColor = 0xFFFFFFUL;            // parseHexColor(cornerColorHex) faded by dotBright
+    // Opt-in: take the running effect's lit-word colour (wcfx_fxCorner) instead of the fixed
+    // hex, so the dots follow the face when its colour/palette changes. cornerColorHex stays
+    // the fallback for when this is off. Press feedback never does this — a press should read
+    // distinctly from the face. Default off so upgrading doesn't change anyone's dots.
+    bool     dotUseFx = false;
     // Corner order: Top-Left, Top-Right, Bottom-Left, Bottom-Right (matches readme wiring).
     int8_t   cbBtn[4] = { 1, 2, 3, 4 };           // WLED button index per corner (-1 = off)
     int16_t  cbLed[4] = { 257, 259, 256, 258 };   // LED pixel index per corner (-1 = off)
@@ -897,7 +919,10 @@ class WordClockFxUsermod : public Usermod {
         for (int i = 0; i < dots && i < 4; i++) {
           const uint8_t c = dotSeq[i];
           if (cbLed[c] < 0 || cbLed[c] >= (int)total) continue;
-          strip.setPixelColor((uint16_t)cbLed[c], cornerColor);
+          // dotUseFx: the effect's colour at this corner of the face, faded here since
+          // dotBright is only pre-baked into cornerColor (the fixed-colour path).
+          strip.setPixelColor((uint16_t)cbLed[c],
+                              dotUseFx ? color_fade(wcfx_fxCorner[c], dotBright, true) : cornerColor);
         }
       }
       if (cornerLeds) {
@@ -1028,6 +1053,7 @@ class WordClockFxUsermod : public Usermod {
       top[FPSTR(_minuteDots)]  = minuteDots;
       top[F("cornerColor")]    = cornerColorHex;
       top[F("dotBright")]      = dotBright;
+      top[F("dotUseFx")]       = dotUseFx;
       top[F("dotStart")]       = dotStart;
       char ck[8];
       for (uint8_t i = 0; i < 4; i++) {
@@ -1092,6 +1118,7 @@ class WordClockFxUsermod : public Usermod {
       // isn't read back as 0 and blacked out.
       configComplete &= getJsonValue(top[F("pressBright")],    pressBright, 255);
       configComplete &= getJsonValue(top[F("dotBright")],      dotBright,   255);
+      configComplete &= getJsonValue(top[F("dotUseFx")],       dotUseFx,    false);
       configComplete &= getJsonValue(top[F("dotStart")],       dotStart,    0);
       // v1.7.0 split the one corner colour in two. Configs written before that carry only
       // "cornerColor" — inherit it so upgrading doesn't flip the press feedback to white.
@@ -1259,10 +1286,22 @@ class WordClockFxUsermod : public Usermod {
                 "var rows=[];for(var i=0;i<ps.length;i++)rows.push([ps[i][0],[ps[i][1]],wcfxwxTest(ps[i][2])]);"
                 "wcfxtbl(['Weather','Preset','Test'],rows);})();"));
       // Corner section: one row per feature (press feedback / minute dots), each with its
-      // own colour + brightness, then the per-corner button/LED mapping.
-      oappend(F("wcfxtbl(['Feature','On','Color (hex)','Bright (0-255)'],["
-                "['Light LED on press',['cornerLeds','pressColor','pressBright']],"
-                "['Minute dots',['minuteDots','cornerColor','dotBright']]]);"));
+      // own colour + brightness, then the per-corner button/LED mapping. The empty field name
+      // gives the press row an empty cell under 'Use FX color' (mv() no-ops on no match), so
+      // the table stays rectangular — that option is dots-only.
+      oappend(F("wcfxtbl(['Feature','On','Color (hex)','Bright (0-255)','Use FX color'],["
+                "['Light LED on press',['cornerLeds','pressColor','pressBright','']],"
+                "['Minute dots',['minuteDots','cornerColor','dotBright','dotUseFx']]]);"));
+      // The dots' fixed colour is inert while 'Use FX color' is on — dim it to say so. Never
+      // disable the input: WLED's settings form skips disabled fields, which would drop
+      // cornerColor from the saved config. Each field can have a hidden companion input of the
+      // same name, so filter by type rather than trusting [0].
+      oappend(F("(function(){var b=null,c=null,a=d.getElementsByName('WordClockFx:dotUseFx');"
+                "for(var i=0;i<a.length;i++)if(a[i].type==='checkbox')b=a[i];"
+                "a=d.getElementsByName('WordClockFx:cornerColor');"
+                "for(i=0;i<a.length;i++)if(a[i].type!=='hidden')c=a[i];"
+                "if(!b||!c)return;var u=function(){c.style.opacity=b.checked?'.4':'';};"
+                "b.addEventListener('change',u);u();})();"));
       oappend(F("(function(){var dd=addDropdown('WordClockFx','dotStart');if(!dd)return;"
                 "var o=['Top-Left','Top-Right','Bottom-Left','Bottom-Right'];"
                 "for(var i=0;i<4;i++)addOption(dd,o[i],i);})();"));
@@ -1277,6 +1316,7 @@ class WordClockFxUsermod : public Usermod {
       oappend(F("addInfo('WordClockFx:longitude', 1, \"<i class='wcfxi'><a href='https://www.latlong.net' target='_blank'>find lat/lon</a></i>\");"));
       oappend(F("addInfo('WordClockFx:layout', 1, \"<i class='wcfxi'>add faces: upload wcfx-*.json via /edit; delete a stock file to restore it; position via the segment's 2D bounds</i>\");"));
       oappend(F("addInfo('WordClockFx:dotStart', 1, \"<i class='wcfxi'>dots fill clockwise from this corner; 5-minute layouts only</i>\");"));
+      oappend(F("addInfo('WordClockFx:dotUseFx', 1, \"<i class='wcfxi'>match the clock face</i>\");"));
 
       // ---- live status panel + "Update now" -----------------------------------
       oappend(F("addInfo('WordClockFx:fetchWeather', 1, \"<div id='wcfxstat'>loading current weather...</div>"
