@@ -133,11 +133,18 @@ In file order:
   TLS is disabled in the WLED framework build (`CONFIG_MBEDTLS_TLS_DISABLED=y`); do not attempt
   HTTPS/WiFiClientSecure/esp_http_client. 2000 ms timeout caps `loop()` blocking; `haveHumidity`/
   `haveWind` reset per response.
-- **`handleOverlayDraw()`** — corner-LED minute dots (`minute % 5` on `cbLed[]`, gated on the
-  effect being active) drawn first, then corner-button → LED feedback using native WLED buttons
-  (`isButtonPressed`), overriding pixels 256–259 while held.
+- **`handleOverlayDraw()`** — corner-LED minute dots (`minute % 5`, gated on the effect being
+  active) drawn first, then corner-button → LED feedback using native WLED buttons
+  (`isButtonPressed`), overriding pixels 256–259 while held. Dots walk `dotSeq[]` — the
+  clockwise corner ring rotated to start at `dotStart` — **not** `cbLed[]` order, which is
+  stored TL,TR,BL,BR. Dots and press feedback have separate colours/brightnesses
+  (`cornerColor`/`dotBright` vs `pressColor`/`pressBright`); the LED "Test" is always full
+  white so a dimmed colour can't make a correctly-wired pixel look dead.
 - **`addToConfig` / `readFromConfig`** — settings; temperature bands are clamped monotonic
-  (cold ≤ cool ≤ warm) on load.
+  (cold ≤ cool ≤ warm) on load. Brightness is baked into the cached `uint32_t` colours via
+  `color_fade()` at read time, so the draw path does no per-frame scaling — anything that
+  changes a `*ColorHex` or `*Bright` must redo both. Configs predating the colour split
+  (< v1.7.0) seed `pressColor` from `cornerColor`.
 - **`appendConfigData()`** — builds the whole settings UI by injecting JS/CSS via `oappend(F(…))`.
 - **`WCFX_DEFAULT_TRANSITION_MS`** build flag (optional) re-applies the boot transition time.
 

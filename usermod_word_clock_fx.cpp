@@ -10,8 +10,8 @@
 /*
  * Word Clock FX - RGBW matrix word clock as a WLED Effect (English, selectable layouts).
  *
- * Version : 1.6.3
- * Updated : 2026-07-13
+ * Version : 1.7.0
+ * Updated : 2026-07-24
  * Author  : Austin St. Aubin <austinsaintaubin@gmail.com>
  * Note    : Developed with AI assistance; validated by building against WLED.
  *
@@ -32,7 +32,8 @@
  *   - wcfx-11x10.json "WordClock 2022" (printables.com/model/311949), 5-minute + AM/PM
  * The settings dropdown lists every layout file by its "name" field, with a docs link
  * from its "link" field. The layout draws from the segment's top-left; position it with
- * the segment's 2D bounds. Corner LEDs can count the minutes a 5-minute face can't show.
+ * the segment's 2D bounds. Corner LEDs can count, clockwise, the minutes a 5-minute face
+ * can't show.
  *
  * It also has an integrated Open-Meteo weather client (free, no API key) that:
  *   - feeds the outdoor temperature to the WARM/COOL/HOT/COLD words, and
@@ -40,7 +41,7 @@
  * Temperature can also be pushed via the JSON API ({"WordClockFx":{"temp":N}}).
  */
 
-#define WCFX_VERSION "1.6.3"   // usermod_word_clock_fx
+#define WCFX_VERSION "1.7.0"   // usermod_word_clock_fx
 
 // ---- Layouts --------------------------------------------------------------------
 // A layout = grid dimensions + grammar style + a role-tagged word table. A word is a
@@ -386,17 +387,27 @@ class WordClockFxUsermod : public Usermod {
     unsigned long geoNextTry = 0;                 // earliest retry after a geocode failure
     static constexpr unsigned long GEO_RETRY_MS = 60UL * 60UL * 1000UL; // re-geocode a failed place at most hourly
 
-    // Corner buttons: light a mapped LED while its (native WLED) button is held.
+    // Corner buttons: light a mapped LED while its (native WLED) button is held. Press
+    // feedback carries its own colour/level so a press reads distinctly from the dots below.
     bool     cornerLeds = false;
-    String   cornerColorHex = "FFFFFF";           // RRGGBB or RRGGBBWW
-    uint32_t cornerColor = 0xFFFFFFUL;            // parsed from cornerColorHex
+    String   pressColorHex = "FFFFFF";            // RRGGBB or RRGGBBWW
+    uint8_t  pressBright = 255;                   // 0-255, WLED convention (255 = as authored)
+    uint32_t pressColor = 0xFFFFFFUL;             // parseHexColor(pressColorHex) faded by pressBright
     // Minute dots: corner LEDs count minute % 5 — the minutes a 5-minute layout can't say.
     // Only meaningful on 5-minute grammars (an exact-minute face already shows the minute),
     // so the display is gated to those layouts; default on since that's where it helps.
     bool     minuteDots = true;
+    String   cornerColorHex = "FFFFFF";           // dot colour, RRGGBB or RRGGBBWW
+    uint8_t  dotBright = 255;
+    uint32_t cornerColor = 0xFFFFFFUL;            // parseHexColor(cornerColorHex) faded by dotBright
     // Corner order: Top-Left, Top-Right, Bottom-Left, Bottom-Right (matches readme wiring).
     int8_t   cbBtn[4] = { 1, 2, 3, 4 };           // WLED button index per corner (-1 = off)
     int16_t  cbLed[4] = { 257, 259, 256, 258 };   // LED pixel index per corner (-1 = off)
+    // Dots sweep clockwise around the face, not in cbLed[] order. dotSeq is the clockwise
+    // ring (as indices into cbBtn[]/cbLed[]) rotated to begin at dotStart, precomputed in
+    // readFromConfig so the draw path stays a plain array walk. Default = from Top-Left.
+    uint8_t  dotStart  = 0;                       // corner the dots count from (0=TL..3=BR)
+    uint8_t  dotSeq[4] = { 0, 1, 3, 2 };
     int      testLed  = -1;                        // settings "Test": light this pixel briefly
     unsigned long testLedUntil = 0;
 
@@ -542,14 +553,16 @@ class WordClockFxUsermod : public Usermod {
       return s;
     }
 
-    // "RRGGBB" or "RRGGBBWW" hex -> packed RGBW. A malformed value falls back to white
-    // rather than parsing to 0 (black), which would make the corner LEDs / minute dots
-    // look dead with no indication why.
+    // "RRGGBB" or "RRGGBBWW" hex (a leading '#' is tolerated) -> packed RGBW. A malformed
+    // value falls back to white rather than parsing to 0 (black), which would make the
+    // corner LEDs / minute dots look dead with no indication why.
     static uint32_t parseHexColor(const String &s) {
-      const size_t len = s.length();
+      const char *p = s.c_str();
+      if (*p == '#') p++;                  // value pasted from a colour picker
+      const size_t len = strlen(p);
       char *end = nullptr;
-      const uint32_t v = (uint32_t)strtoul(s.c_str(), &end, 16);
-      if ((len != 6 && len != 8) || end != s.c_str() + len)
+      const uint32_t v = (uint32_t)strtoul(p, &end, 16);
+      if ((len != 6 && len != 8) || end != p + len)
         return RGBW32(255, 255, 255, 0);   // not clean 6/8-digit hex -> white
       if (len == 8) return RGBW32((v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
       return RGBW32((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF, 0);
@@ -874,26 +887,31 @@ class WordClockFxUsermod : public Usermod {
     void handleOverlayDraw() override {
       const uint16_t total = strip.getLengthTotal();
       // Minute dots: corners count minute % 5 (the remainder a 5-minute layout can't
-      // say), filling in cbLed[] order. Drawn before the button feedback so a held
-      // button still overrides its corner. Gated to 5-minute grammars — an exact-minute
-      // face already spells out the minute, so dots there would be redundant.
+      // say), sweeping clockwise from the dotStart corner (dotSeq) so they read like a
+      // clock hand rather than zig-zagging. The corner table's LED indices remap which
+      // physical pixel each corner is — they don't change the sequence. Drawn before the
+      // button feedback so a held button still overrides its corner. Gated to 5-minute
+      // grammars — an exact-minute face already spells out the minute.
       if (minuteDots && enabled && wcfx_layout->grammar == WCFX_GRAM_FIVE && effectActive()) {
         const int dots = minute(localTime) % 5;
         for (int i = 0; i < dots && i < 4; i++) {
-          if (cbLed[i] < 0 || cbLed[i] >= (int)total) continue;
-          strip.setPixelColor((uint16_t)cbLed[i], cornerColor);
+          const uint8_t c = dotSeq[i];
+          if (cbLed[c] < 0 || cbLed[c] >= (int)total) continue;
+          strip.setPixelColor((uint16_t)cbLed[c], cornerColor);
         }
       }
       if (cornerLeds) {
         for (int i = 0; i < 4; i++) {
           if (cbBtn[i] < 0 || cbLed[i] < 0 || cbLed[i] >= (int)total) continue;
           if (cbBtn[i] < WLED_MAX_BUTTONS && isButtonPressed((uint8_t)cbBtn[i]))
-            strip.setPixelColor((uint16_t)cbLed[i], cornerColor);
+            strip.setPixelColor((uint16_t)cbLed[i], pressColor);
         }
       }
       // settings "Test" button: light a pixel for a few seconds (works even if disabled).
+      // Always full white — it checks wiring/indices, so a dimmed or dark configured
+      // colour must not make a correctly-mapped LED look dead.
       if (testLed >= 0 && testLed < (int)total && millis() < testLedUntil)
-        strip.setPixelColor((uint16_t)testLed, cornerColor);
+        strip.setPixelColor((uint16_t)testLed, RGBW32(255, 255, 255, 0));
     }
 
     // JSON API: {"WordClockFx":{"temp":22.5}} pushes a temperature in °C;
@@ -1005,8 +1023,12 @@ class WordClockFxUsermod : public Usermod {
       top[FPSTR(_showPeriod)]  = showPeriod;
       top[FPSTR(_layout)]      = layoutFile;   // String -> form "text" descriptor, round-trips
       top[F("cornerLeds")]     = cornerLeds;
-      top[F("cornerColor")]    = cornerColorHex;
+      top[F("pressColor")]     = pressColorHex;
+      top[F("pressBright")]    = pressBright;
       top[FPSTR(_minuteDots)]  = minuteDots;
+      top[F("cornerColor")]    = cornerColorHex;
+      top[F("dotBright")]      = dotBright;
+      top[F("dotStart")]       = dotStart;
       char ck[8];
       for (uint8_t i = 0; i < 4; i++) {
         snprintf(ck, sizeof(ck), "cbBtn%u", (unsigned)i); top[ck] = cbBtn[i];
@@ -1066,12 +1088,30 @@ class WordClockFxUsermod : public Usermod {
       configComplete &= getJsonValue(top[F("cornerLeds")],     cornerLeds);
       configComplete &= getJsonValue(top[F("cornerColor")],    cornerColorHex);
       configComplete &= getJsonValue(top[FPSTR(_minuteDots)],  minuteDots, true);
+      // Brightnesses default to 255 (= as authored) so a config written before they existed
+      // isn't read back as 0 and blacked out.
+      configComplete &= getJsonValue(top[F("pressBright")],    pressBright, 255);
+      configComplete &= getJsonValue(top[F("dotBright")],      dotBright,   255);
+      configComplete &= getJsonValue(top[F("dotStart")],       dotStart,    0);
+      // v1.7.0 split the one corner colour in two. Configs written before that carry only
+      // "cornerColor" — inherit it so upgrading doesn't flip the press feedback to white.
+      if (top[F("pressColor")].isNull()) pressColorHex = cornerColorHex;
+      else configComplete &= getJsonValue(top[F("pressColor")], pressColorHex);
       char ck[8];
       for (uint8_t i = 0; i < 4; i++) {
         snprintf(ck, sizeof(ck), "cbBtn%u", (unsigned)i); configComplete &= getJsonValue(top[ck], cbBtn[i]);
         snprintf(ck, sizeof(ck), "cbLed%u", (unsigned)i); configComplete &= getJsonValue(top[ck], cbLed[i]);
       }
-      cornerColor = parseHexColor(cornerColorHex);
+      cornerColor = color_fade(parseHexColor(cornerColorHex), dotBright);
+      pressColor  = color_fade(parseHexColor(pressColorHex),  pressBright);
+      // Rotate the clockwise corner ring so the dots begin at dotStart.
+      if (dotStart > 3) dotStart = 0;
+      {
+        static const uint8_t cw[4] = { 0, 1, 3, 2 };   // TL -> TR -> BR -> BL
+        uint8_t off = 0;
+        for (uint8_t k = 0; k < 4; k++) if (cw[k] == dotStart) { off = k; break; }
+        for (uint8_t k = 0; k < 4; k++) dotSeq[k] = cw[(off + k) & 3];
+      }
       if (fetchMinutes < 1) fetchMinutes = 1;
       // Keep the temperature bands monotonic (cold <= cool <= warm) so a bad config
       // can't leave a band unreachable. Raise each cut to the one below it.
@@ -1094,6 +1134,8 @@ class WordClockFxUsermod : public Usermod {
                 "+'.wcfxtbl th{color:#4aa3ff;font-weight:600;border-bottom:1px solid #2c2c2c}'"
                 "+'.wcfxtbl select,.wcfxtbl input:not([type=checkbox]){margin:0;vertical-align:middle;height:26px;box-sizing:border-box}'"
                 "+'.wcfxtbl input:not([type=checkbox]){width:74px}'"
+                // WLED gives text fields an inline width:250px — too wide for a hex colour cell
+                "+'.wcfxtbl input[name$=Color]{width:92px!important}'"
                 "+'.wcfxtbl input[type=checkbox]{margin:0;vertical-align:middle}'"
                 "+'.wcfxtbl button{margin:0;vertical-align:middle}'"
                 "+'.wcfxi{font-size:11px;opacity:.6;font-style:normal;margin-left:4px}'"
@@ -1148,8 +1190,7 @@ class WordClockFxUsermod : public Usermod {
                 "wcfxlbl('fetchWeather','Fetch weather');wcfxlbl('fetchMinutes','Every (min)');"
                 "wcfxlbl('weatherPresets','Enable presets');wcfxlbl('heatAbove','Heat above (\\u00B0C)');"
                 "wcfxlbl('windAbove','Wind gust above (km/h)');"
-                "wcfxlbl('cornerLeds','Light LED on press');wcfxlbl('cornerColor','LED color');"
-                "wcfxlbl('minuteDots','Minute Dots');"));
+                "wcfxlbl('dotStart','Dots start at');"));
       oappend(F("wcfxsec('cornerLeds','Corner Buttons & LEDs');"));
       // Layout dropdown: scan the FS root for wcfx-*.json, label each option by the
       // file's "name" field; a docs link (the layout's name, from its "link" field)
@@ -1217,6 +1258,14 @@ class WordClockFxUsermod : public Usermod {
                 "['Ice','presetIce',8],['Hail','presetHail',9],['Heat','presetHeat',10],['Wind','presetWind',11],['Severe','presetSevere',12]];"
                 "var rows=[];for(var i=0;i<ps.length;i++)rows.push([ps[i][0],[ps[i][1]],wcfxwxTest(ps[i][2])]);"
                 "wcfxtbl(['Weather','Preset','Test'],rows);})();"));
+      // Corner section: one row per feature (press feedback / minute dots), each with its
+      // own colour + brightness, then the per-corner button/LED mapping.
+      oappend(F("wcfxtbl(['Feature','On','Color (hex)','Bright (0-255)'],["
+                "['Light LED on press',['cornerLeds','pressColor','pressBright']],"
+                "['Minute dots',['minuteDots','cornerColor','dotBright']]]);"));
+      oappend(F("(function(){var dd=addDropdown('WordClockFx','dotStart');if(!dd)return;"
+                "var o=['Top-Left','Top-Right','Bottom-Left','Bottom-Right'];"
+                "for(var i=0;i<4;i++)addOption(dd,o[i],i);})();"));
       oappend(F("(function(){var cr=[['Top-Left',0],['Top-Right',1],['Bottom-Left',2],['Bottom-Right',3]];"
                 "var rows=[];for(var i=0;i<cr.length;i++)rows.push([cr[i][0],['cbBtn'+cr[i][1],'cbLed'+cr[i][1]],wcfxledTest]);"
                 "wcfxtbl(['Corner','Button','LED','Test'],rows);})();"));
@@ -1227,9 +1276,7 @@ class WordClockFxUsermod : public Usermod {
       oappend(F("addInfo('WordClockFx:place', 1, \"<i class='wcfxi'>city or ZIP</i>\");"));
       oappend(F("addInfo('WordClockFx:longitude', 1, \"<i class='wcfxi'><a href='https://www.latlong.net' target='_blank'>find lat/lon</a></i>\");"));
       oappend(F("addInfo('WordClockFx:layout', 1, \"<i class='wcfxi'>add faces: upload wcfx-*.json via /edit; delete a stock file to restore it; position via the segment's 2D bounds</i>\");"));
-      oappend(F("addInfo('WordClockFx:cornerLeds', 1, \"<i class='wcfxi'>native WLED buttons; lights mapped LED while held</i>\");"));
-      oappend(F("addInfo('WordClockFx:cornerColor', 1, \"<i class='wcfxi'>hex RGB or RGBW</i>\");"));
-      oappend(F("addInfo('WordClockFx:minuteDots', 1, \"<i class='wcfxi'>corner LEDs count the minutes a 5-minute layout can't show (minute % 5); 5-minute layouts only</i>\");"));
+      oappend(F("addInfo('WordClockFx:dotStart', 1, \"<i class='wcfxi'>dots fill clockwise from this corner; 5-minute layouts only</i>\");"));
 
       // ---- live status panel + "Update now" -----------------------------------
       oappend(F("addInfo('WordClockFx:fetchWeather', 1, \"<div id='wcfxstat'>loading current weather...</div>"

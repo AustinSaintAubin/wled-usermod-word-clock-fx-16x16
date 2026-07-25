@@ -176,7 +176,7 @@ default `USERMOD_ID_UNSPECIFIED`.) See the WLED docs:
    custom_usermods = https://github.com/AustinSaintAubin/wled-usermod-word-clock-fx-16x16.git#main
    ```
    PlatformIO fetches it automatically — no manual copy and no git submodule needed. The `wled-`
-   library name is auto-recognized as a usermod. Pin a release with `#v1.6.3` instead of `#main`
+   library name is auto-recognized as a usermod. Pin a release with `#v1.7.0` instead of `#main`
    if you prefer a fixed version. For local development you can instead point at a checkout:
    `custom_usermods = symlink:///absolute/path/to/wled-usermod-word-clock-fx-16x16`.
 3. Build & flash for your ESP32 (Wemos Lolin32).
@@ -267,8 +267,9 @@ the whole matrix (e.g. an 11×10 face padded into a 12×12 matrix), frame it wit
 
 **5-minute grammar** floors to the last 5-minute step (10:04 still reads `TEN O'CLOCK`),
 `PAST`/`TO` around the half hour, `A QUARTER` at :15/:45, `TWENTY FIVE` as TWENTY+FIVE.
-**Minute dots** (Corner buttons section, on by default) show the floored-off 1–4 minutes on
-the corner LEDs; they light on 5-minute layouts only (an exact-minute face already says it).
+**Minute dots** (Corner Buttons & LEDs section, on by default) show the floored-off 1–4 minutes
+on the corner LEDs, sweeping clockwise from a corner you pick; they light on 5-minute layouts
+only (an exact-minute face already says it).
 
 > Upgrading from v1.3.0: the saved numeric layout setting migrates automatically, and an
 > existing `/wordclock.json` custom face is renamed to `/wcfx-custom.json` at boot.
@@ -402,28 +403,38 @@ Setup:
 1. Configure the corner LEDs as a **second LED output** in WLED LED Preferences (e.g. 4 px on
    GPIO26 starting at index 256 → pixels 256–259), and the buttons natively in the **Button**
    setup (TTP223 = "Pushbutton (act. high)").
-2. In the usermod settings, **Corner buttons** section:
-   - `Light LED on press` — enable/disable the whole feature.
-   - `LED color` — `RRGGBB` (or `RRGGBBWW` for the W channel), e.g. `FFFFFF`.
-   - A **table** with one row per corner (**Top-Left, Top-Right, Bottom-Left, Bottom-Right**):
-     set each corner's **button index** (WLED button number, −1 = off) and **LED index**
-     (pixel number, −1 = off). Defaults match the wiring in *Pin Info*: TL=btn1→LED257,
-     TR=btn2→LED259, BL=btn3→LED256, BR=btn4→LED258.
-   - Each row has a **Test** button that briefly (~3 s) lights the LED index currently in that
-     field, so you can confirm which physical LED maps to which corner before saving. (Same as
+2. In the usermod settings, **Corner Buttons & LEDs** section:
+   - A **feature table** with one row per use of the corner LEDs — `Light LED on press` and
+     `Minute dots` — each with its own **On** checkbox, **Color (hex)** (`RRGGBB`, or
+     `RRGGBBWW` for the W channel; a leading `#` is accepted) and **Bright (0-255)**
+     (WLED's brightness scale; 255 = the colour exactly as entered, 0 = off). The two are
+     independent, so you can flash a bright press over dim ambient dots.
+   - `Dots start at` — which corner the minute dots count from (see *Minute dots* below).
+   - A **corner table** with one row per corner (**Top-Left, Top-Right, Bottom-Left,
+     Bottom-Right**): set each corner's **button index** (WLED button number, −1 = off) and
+     **LED index** (pixel number, −1 = off). Defaults match the wiring in *Pin Info*:
+     TL=btn1→LED257, TR=btn2→LED259, BL=btn3→LED256, BR=btn4→LED258.
+   - Each corner row has a **Test** button that briefly (~3 s) lights the LED index currently
+     in that field at **full white**, so you can confirm which physical LED maps to which
+     corner before saving — regardless of the colours/brightnesses configured above. (Same as
      the JSON API: `{"WordClockFx":{"ledtest":256}}`.)
 
-The LED is lit (via `handleOverlayDraw`, scaled by master brightness) only while
+The LED is lit (via `handleOverlayDraw`, at the row's brightness and then scaled by master
+brightness) only while
 `isButtonPressed()` is true for that button, so momentary and self-locking touch buttons both
 work; when released it returns to its normal output.
 
 **Minute dots** (same section, **on by default**): with a 5-minute layout the words can't show
 the exact minute — `Minute dots` has the corner LEDs count the remainder (`minute % 5`, so
-10:07 shows `FIVE PAST TEN` + 2 dots). Dots fill in the corner-table order (TL → TR → BL → BR
-by default; reorder the LED indices to change the fill direction), use the same `LED color`,
-and only show while the Word Clock FX effect is active **on a 5-minute layout** (they're
-suppressed on exact-minute faces, which already spell the minute out). A held corner button
-still overrides its dot.
+10:07 shows `FIVE PAST TEN` + 2 dots). Dots sweep **clockwise** around the face, beginning at
+the `Dots start at` corner (default Top-Left, so TL → TR → BR → BL). The sequence follows the
+corner *positions*, so the corner table's LED indices remap which physical pixel each corner
+is without changing the fill direction — to run counter-clockwise, swap the LED indices of the
+two corners flanking your start corner (starting at Top-Left, swap the Top-Right and
+Bottom-Left LED indices). Dots use the `Minute dots` colour and brightness, and only show
+while the Word Clock FX effect is active **on a 5-minute layout** (they're suppressed on
+exact-minute faces, which already spell the minute out). A held corner button still overrides
+its dot.
 
 ---
 
