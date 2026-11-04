@@ -10,12 +10,14 @@ repository, updating the README, and deploying to hardware.
 
 | File | Purpose |
 | --- | --- |
-| `wcfx-16x16-mk3-until.json` | MK3 face, UNTIL phrasing ("TEN MINUTES UNTIL EIGHT") |
-| `wcfx-16x16-mk3-to.json` | MK3 face, TO phrasing ("TEN MINUTES TO EIGHT") |
-| `wcfx_validate.py` | Validator/scorer — re-run after ANY layout edit (see §6) |
+| `wcfx-16x16-mk3.json` | MK3 face — the firmware default; carries both `until` and `to`, the Connector setting picks the phrasing |
+| `../tools/wcfx_validate.py` | Validator/scorer — re-run after ANY layout edit (see §6) |
+| `../tools/wcfx_validate_run.py` | Driver for the above; validates every face |
 
 Filename convention (use for all future faces):
-`wcfx-{size}-{iteration}-{variant}.json` → e.g. `wcfx-16x16-mk3-until.json`.
+`wcfx-{size}-{iteration}[-{variant}].json` → e.g. `wcfx-16x16-mk3.json`. (A variant
+suffix is only for a physically different panel — a phrasing choice the panel already
+prints, like UNTIL vs TO, is a firmware setting, not a second file.)
 
 ---
 
@@ -24,9 +26,8 @@ Filename convention (use for all future faces):
 > ### MK3 Face (16×16, exact-minute)
 >
 > The MK3 face is a machine-validated redesign of the MK2 layout with a
-> **dual connector**: both UNTIL and TO are printed on the panel, and two
-> otherwise-identical layout files let you switch phrasing from the Layout
-> dropdown — no reflash, no new faceplate. The face supports both
+> **dual connector**: both UNTIL and TO are printed on the panel, and the
+> Connector setting switches the phrasing — no reflash, no new faceplate. The face supports both
 > period-of-day display modes (MORNING/AFTERNOON/EVENING/AT NIGHT words
 > **and** AM/PM tiles) plus the full temperature scale
 > (`& COLD / COOL / WARM / HOT`).
@@ -64,21 +65,28 @@ A F T E R N O O N E V E N I N G
 
 ---
 
-## 2. Repository integration (coding-agent task list)
+## 2. Repository integration — DONE (v1.6.0)
 
-1. Copy `wcfx-16x16-mk3-until.json` and `wcfx-16x16-mk3-to.json` into the
-   repo's `layouts/` directory so they compile in and seed to the
-   filesystem like the existing stock faces.
-2. Update the README: replace/extend the MK2 layout section with §1 above
-   and the updated layout table (the letter grid). Note the dual-connector
-   mechanism explicitly — it is the headline feature.
-3. If stock-face seeding is list-based in the usermod source, append both
-   new filenames to that list. Keep the JSON `name` fields
-   (`"MK3 16x16 (until)"`, `"MK3 16x16 (to)"`) — they sort adjacently in
-   the Layout dropdown.
-4. Do NOT modify word coordinates without re-running the validator (§6).
-   Filler letters (cells not covered by any `words` entry) may be changed
-   freely for panel-printing purposes.
+Both faces ship as stock layouts; this section is kept as a record of how they
+landed, not as work to do.
+
+- `wcfx-16x16-mk3-until.json` and `wcfx-16x16-mk3-to.json` live in `layouts/`, so
+  `tools/gen_layouts.py` embeds them and the firmware seeds them to the filesystem
+  like every other stock face. No list in the source to append to.
+- `wcfx-16x16-mk3-until.json` carries `"default": true` — it is the firmware default
+  face, the fallback, and the migration target for older `layout` config values.
+- The shipped dropdown labels are **`16x16 - MK3 - until`** / **`16x16 - MK3 - to`**
+  (the `size - iteration - variant` scheme used across all faces), not the
+  `MK3 16x16 (until)` form this document originally proposed.
+- The readme's MK3 section (§"Layout MK3") documents the dual-connector mechanism.
+- **v1.10.1:** the two files were merged into `wcfx-16x16-mk3.json` (label
+  **`16x16 - MK3`**), which carries both `until` and `to`; the firmware's Connector
+  setting picks one. The old files are renamed to `.json.bak` on device and saved
+  selections migrate (a `-to` selection also sets Connector = To).
+
+Still binding: **do NOT modify word coordinates without re-running the validator
+(§6).** Filler letters (cells no `words` entry covers) may be changed freely for
+panel-printing purposes.
 
 ## 3. Deploying to a running clock (no reflash path)
 
@@ -98,9 +106,9 @@ A F T E R N O O N E V E N I N G
 ## 4. Face specification
 
 Grid: 16×16, exact-minute grammar. Words are horizontal `[role, x, y, len]`
-entries, `(x, y)` zero-indexed from top-left. The two JSON files are the
-authoritative word maps; they are identical except the connector:
-`["until", 0, 8, 5]` vs `["to", 6, 8, 2]`.
+entries, `(x, y)` zero-indexed from top-left. `wcfx-16x16-mk3.json` is the
+authoritative word map; it carries both connectors, `["until", 0, 8, 5]` and
+`["to", 6, 8, 2]` (never lit together).
 
 Band structure (rows 1-based): row 1 IT/IS + TWENTY + ONE; rows 2–6 minute
 words 2–19 (teens embed their units: FOUR⊂FOURTEEN, SIX⊂SIXTEEN,
@@ -141,16 +149,22 @@ validator makes re-exploration cheap.
 ## 6. Validation — run this after ANY layout change
 
 ```
-python3 wcfx_validate.py   # module; drive it like faces_final.py does
+python3 tools/wcfx_validate_run.py   # drives tools/wcfx_validate.py over every face
+python3 tools/test_grammar.py        # C++ wcfxBuildMask() vs the Python model
 ```
 
 Hard constraints enforced across all 1,440 minutes × both period modes:
 C1 every emitted role exists; C2 word coordinates spell their text on the
-grid; C3 strict row-major reading order for every sentence; C4 co-lit
-same-row words keep ≥1 dark cell (explicit fusion whitelist: `&`+COLD,
-a symbol boundary). Expected result for both MK3 files: `PASS (0 unique
-issues)`; spares 24/256 (until file) and 27/256 (to file); avg lit LEDs
-~38/~37.
+grid; C3 strict row-major reading order for every sentence (AM/PM are exempt
+— they're indicator tiles, not sentence words, and some faces park them in a
+corner); C4 co-lit same-row words keep ≥1 dark cell (explicit fusion
+whitelist: `&`+COLD and TWENTY+FIVE, both symbol/word boundaries). Expected
+result for both MK3 files: `PASS (0 unique issues)`; spares 24/256 (until
+file) and 27/256 (to file); avg lit LEDs ~38/~37.
+
+The second command is the one that keeps the first honest: `wcfx_validate.py`
+re-implements the grammar in Python, so `test_grammar.py` compiles the real
+`wcfxBuildMask()` and diffs the two. Both run in CI on every push.
 
 Rules for future edits an agent must not break: words are horizontal only;
 minute band must precede MINUTES, which precedes PAST/the connector, which

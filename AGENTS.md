@@ -7,13 +7,15 @@ Operational knowledge for AI agents / contributors working in this repo. End-use
 
 An **out-of-tree WLED community usermod**: a first-class WLED Effect ("Word Clock FX") for
 RGBW matrix word clocks. Layouts are `/wcfx-*.json` files on the WLED FS (stock faces
-seeded at boot: 16×16 MK3 in until/to connector variants — the panel prints both, so the
-file choice IS the phrasing; default mk3-until — plus 16×16 MK1 and the 11×10
-"WordClock 2022"; users add their own via `/edit`),
-selected by a settings dropdown built from a FS scan. Plus period-of-day / AM-PM and
+seeded at boot: 16×16 MK3 (default; prints both UNTIL and TO, the `connector` setting
+picks one — role `until` is its own `WR_UNTIL`, no longer an alias of `to`) plus 16×16 MK1
+and the 11×10 "WordClock 2022"; users add their own via `/edit`),
+selected by a settings dropdown built from a FS scan. Plus period-of-day words / AM-PM
+(`periodMode` setting: Off/Words/AM-PM/Both bit flags, single-kind modes fall back to the
+other kind on faces without it) and
 temperature words, an optional Open-Meteo weather client (weather → preset switching),
 corner-button → LED feedback and corner-LED minute dots. **All code lives in one file:
-`usermod_word_clock_fx.cpp`** (~1100 lines). MIT licensed.
+`usermod_word_clock_fx.cpp`** (~1650 lines). MIT licensed.
 
 It is *not* part of the WLED tree — WLED maintainers asked for it out-of-tree
 (wled/WLED#5708, closed). It's listed in the WLED community-usermods index (wled/WLED-Docs#336).
@@ -72,6 +74,28 @@ The `-d` flag points it at the WLED checkout so the commands work from any direc
 If the existing `platformio_override.ini` is unrecognizable, don't guess — rebuild a minimal one
 from the sample above, or ask the user.
 
+### Tests
+
+Three checks, none needing hardware or a WLED checkout. CI (`.github/workflows/validate.yml`)
+runs all three on push/PR; run them locally before any release.
+
+| Command | What it proves |
+|---|---|
+| `python3 tools/gen_layouts.py` | every `layouts/*.json` is structurally valid; regenerates the embedded header |
+| `python3 tools/wcfx_validate_run.py` | C1–C4 over all 1,440 minutes for every face with a `letters` grid (both grammars) |
+| `python3 tools/test_grammar.py` | the **real** `wcfxBuildMask()`, compiled for the host, agrees with the Python model in `wcfx_validate.py` across 1,440 min × 4 period modes × 2 connectors × 2 temperature bands |
+| `python3 tools/check_settings_js.py` | the JS `appendConfigData()` emits actually **parses** (reconstructs the payload from the `oappend` literals, runs it through `node --check`) |
+
+`test_grammar.py` slices the grammar section out of the cpp between the `// ---- Layouts ---`
+and `// Per-segment render state` markers plus `roleFromToken()` — **if you move or rename
+those, the test says so rather than silently passing.** It prefers a local `g++` and falls back
+to `podman run docker.io/library/gcc:14` (this workstation has no g++, so podman is the normal
+path). Without either it SKIPs loudly.
+
+That parity test is the reason `wcfx_validate.py` can be trusted: it re-implements the grammar,
+so before this existed a C++ grammar change left the validator checking the *old* sentence and
+still printing PASS.
+
 Gotchas:
 - Every build runs `tools/gen_layouts.py` (library.json `extraScript`): embeds + structurally
   validates `layouts/*.json`. The deep 1,440-minute face validator is **manual by default** —
@@ -102,7 +126,8 @@ In file order:
   dropped into `layouts/` is embedded + seeded automatically on the next build. Exactly one
   layout carries `"default": true` — the generator turns it into `WCFX_DEFAULT_LAYOUT_FILE`/
   `_PATH` defines (firmware default face, fallback, and config-migration target; no face
-  filenames are hardcoded in the cpp).
+  filenames are hardcoded in the cpp, apart from the legacy-name migrations in
+  `readFromConfig()` / `seedLayoutFiles()`).
   Two grammar engines (exact-minute / floored 5-minute) drive any layout via
   `wcfxLightRole()`; roles a layout lacks are silent no-ops. Mask is
   `WcfxRow(uint32_t)[WCFX_MAX_H]` (max 32×32). Works in logical X/Y only (serpentine handled by
@@ -112,27 +137,54 @@ In file order:
   (`allocateData`), crossfades via `strip.getTransition()`, rebuilds on minute/band/layout-gen
   change.
 - **Layout loading** — every layout is parsed from JSON into a heap table:
-  `loadLayoutFile()`/`loadLayoutFlash()` → `parseLayoutDoc()` (own `DynamicJsonDocument(8192)` —
-  **8k, the 16×16 file overflows 4k**; never WLED's pinned doc). Fallback chain: selected file →
-  embedded fallback (`wcfxFallbackJson()`: the default mk3-until entry, else the first) → `WCFX_LAYOUT_EMPTY`. `parseLayoutDoc` repoints `wcfx_layout` to a safe layout
-  **before** freeing the old table (settings saves run in async_tcp while the effect renders);
-  on validation failure the active layout is left untouched. Schema: `"name"` (dropdown label),
-  `"link"` (docs URL), `"width"`/`"height"` (short `w`/`h` accepted), `"grammar"`, `"words"`
-  (`[role,x,y,len]`; `and` = the `&` tile, legacy alias `amp`), optional `"letters"` (row
-  strings — rendered as the settings-page grid preview client-side, **filtered out of the
-  device parse** via `fillLayoutFilter`). Config key `layout` is a **String filename** (v1.3.0 ints 0/1/2
-  migrate in `readFromConfig`; `/wordclock.json` renamed to `/wcfx-custom.json` at boot). Status
-  string surfaces on the Info page; `{"WordClockFx":{"reloadLayout":true}}` re-reads without
-  reboot. The settings dropdown is built in `appendConfigData` from a root-FS scan of
+  `loadLayoutFile()`/`loadLayoutFlash()` → `parseLayoutDoc()` (own
+  `DynamicJsonDocument(WCFX_LAYOUT_DOC_BYTES)` — **8k, the 16×16 file overflows 4k**; never
+  WLED's pinned doc). Fallback chain: selected file → embedded fallback (`wcfxFallbackJson()`:
+  the default mk3 entry, else the first) → `WCFX_LAYOUT_EMPTY`; on validation failure the
+  active layout is left untouched.
+  **All layout swaps are deferred to `loop()`** via the `layoutReloadReq`/`layoutReseedReq`
+  flags — `readFromConfig` and `readFromJsonState` only *request* one. That is what makes the
+  `layoutSlot[2]`/`slotWords[2]` deferred free safe: `UsermodManager::loop()` shares a task with
+  `strip.service()` and runs before it, so a swap can never land mid-frame. (Pre-v1.10.1 these
+  applied straight from async_tcp and relied on swaps being "seconds apart"; two rapid
+  `reloadLayout` POSTs freed a word table the render was still walking.) **Never call
+  `applyLayout()` from a web/JSON handler — set the flag.**
+  A settings save now reloads **only when the selected filename changed**; the settings page's
+  Reload button (and `reloadLayout`) is how you re-read an edited file.
+  Schema: `"name"` (dropdown label), `"link"` (docs URL), `"width"`/`"height"` (short `w`/`h`
+  accepted), `"grammar"`, `"words"` (`[role,x,y,len]`; `and` = the `&` tile, legacy alias
+  `amp`), optional `"letters"` (row strings — rendered as the settings-page grid preview
+  client-side, **filtered out of the device parse** via `fillLayoutFilter`). Config key
+  `layout` is a **filename string** (v1.3.0 ints 0/1/2 migrate in `readFromConfig`;
+  `/wordclock.json` renamed to `/wcfx-custom.json` at boot). Status string surfaces on the Info
+  page. The settings dropdown is built in `appendConfigData` from a root-FS scan of
   `wcfx-*.json` — the runtime-emitted `["file","name","link"]` entries go through `wcfxJsSan()`
-  (one bad layout file must never break the settings-page JS).
-- **`WxState` enum + `codeToState()`** — WMO code → weather state. `WX_SEVERE` is
-  **intentionally never produced here** (Open-Meteo has no tornado code); it's pushed externally
-  via JSON API / Home Assistant. Keep the comment that says so.
+  (one bad layout file must never break the settings-page JS); a file that won't parse is
+  labelled `(bad JSON)` rather than listed under its bare filename.
+- **Cross-task strings are fixed `char` buffers, not `String`** — `layoutFile`, `layoutName`,
+  `layoutLink`, `layoutStatus`, `place`, `geoFor`. They're written on one task and read on
+  another (`addToJsonInfo` runs from *both* async_tcp and loop), and a `String` realloc
+  mid-read hands the reader a freed `c_str()`. Write them via `setStatus()` / `wcfxCopySan()` /
+  `strlcpy`, never `=`. **ArduinoJson copies a `char*` but links a `const char*`** — they're
+  added to the doc from non-const methods, so keep those methods non-const.
+- **`WxState` enum + `WCFX_WX[]` + `codeToState()`** — WMO code → weather state. **`WCFX_WX[]`
+  is the single source for the 12 states** (config key + display name): it drives
+  `addToConfig`, `readFromConfig`, `stateName()`, and — emitted as the `wcfxWX` JS array by
+  `appendConfigData` — both the settings preset table and its dropdown population. Adding a
+  state is one row. `WX_SEVERE` is **intentionally never produced by `codeToState()`**
+  (Open-Meteo has no tornado code); it's pushed externally via JSON API / Home Assistant. Keep
+  the comment that says so.
 - **Open-Meteo client** — `fetch()` / `fetchOpenMeteo()` / `geocode()`. **Plain HTTP only**:
   TLS is disabled in the WLED framework build (`CONFIG_MBEDTLS_TLS_DISABLED=y`); do not attempt
-  HTTPS/WiFiClientSecure/esp_http_client. 2000 ms timeout caps `loop()` blocking; `haveHumidity`/
-  `haveWind` reset per response.
+  HTTPS/WiFiClientSecure/esp_http_client. The path+query lives once in **`WCFX_OM_QUERY`**,
+  used by the request (`http://`) and by the Info page's "view source" link (`https://`, opened
+  by the user's browser) — the differing scheme is deliberate, so don't "fix" it.
+  Both calls run on the render task, so `httpTimeouts()` sets the read *and* connect timeouts
+  (`setTimeout` alone only bounds reads; the connect default is 5 s). DNS is the remaining
+  floor — `hostByName` can block ~14–16 s and isn't settable — so `fetch()` does **at most one
+  blocking call per `loop()` iteration** (a geocode hands off to `fetchSoon`) and `retryDue()`
+  backs off 1→16 min after repeated failures. `wxErr`/`errName()` surface *why* a fetch has
+  never succeeded; `haveHumidity`/`haveWind` reset per response.
 - **`handleOverlayDraw()`** — corner-LED minute dots (`minute % 5`, gated on the effect being
   active) drawn first, then corner-button → LED feedback using native WLED buttons
   (`isButtonPressed`), overriding pixels 256–259 while held. Dots walk `dotSeq[]` — the
@@ -152,6 +204,12 @@ In file order:
   cached colour to bake into, so it applies `dotBright` per dot at draw time. Configs predating
   the colour split (< v1.7.0) seed `pressColor` from `cornerColor`.
 - **`appendConfigData()`** — builds the whole settings UI by injecting JS/CSS via `oappend(F(…))`.
+  Shared JS helpers live at the top: `wcfxpost(body)` (JSON-API POST), `wcfxst(html)` (write the
+  status card), `wcfxbtn(label,fn)` (a button in a `<td>`), plus `wcfxsec`/`wcfxlbl`/`wcfxtbl`.
+  **Use them** — the repeated `fetch(...)`/`getElementById('wcfxstat')` spellings they replaced
+  were most of this function's bulk and every copy was another chance to unbalance a quote.
+  The 12 weather rows (`wcfxWX`) and the corner names (`wcfxCR`) are emitted from the C++
+  tables, not written out again here.
 - **`WCFX_DEFAULT_TRANSITION_MS`** build flag (optional) re-applies the boot transition time.
 
 ## Settings-UI quirks (hard-won — read before touching `appendConfigData`)
@@ -160,8 +218,9 @@ In file order:
   **between the input and its trailing `<br>`** — a cleanup IIFE after the weather status card
   removes that stray `<br>` (keep it, it's what fixes the spacing).
 - All UI code is JS inside `oappend(F("…"))` C-strings. **One unbalanced quote silently breaks
-  the entire settings page** (fields render raw). A successful compile does NOT prove the UI
-  works — the user must check in a browser.
+  the entire settings page** (fields render raw). `python3 tools/check_settings_js.py` now
+  catches that class of mistake — but it checks **syntax only**. A successful compile *and* a
+  passing syntax check still do NOT prove the UI works; the user must check in a browser.
 - Helpers defined there: `wcfxsec` (section header), `wcfxlbl` (relabel), `wcfxtbl` (move fields
   into a table), `wcfxwxTest`/`wcfxledTest` (test buttons), `wcfxrefresh`/`wcfxupd` (status panel).
 - Info-panel (`/json/info` → `u`) values render via `innerHTML`, so `<a>` links work. Keep
@@ -182,11 +241,11 @@ hatch for seed-if-missing staleness; user-named files untouched).
 The user consumes `#main`, so every push is live on their next (cache-cleared) build; releases
 are checkpoints. For each user-visible batch:
 
-1. Bump the version in **6 places**: `usermod_word_clock_fx.cpp` header `Version :` + `Updated :`
-   date, `WCFX_VERSION` define, `library.json` `version`, readme `#vX.Y.Z` pin example,
-   `examples/platformio_override.sample.ini` header + pin comment.
+1. Bump the version in **7 spots across 4 files**: `usermod_word_clock_fx.cpp` header
+   `Version :` + `Updated :` date + the `WCFX_VERSION` define, `library.json` `version`,
+   readme `#vX.Y.Z` pin example, `examples/platformio_override.sample.ini` header + pin comment.
 2. Semver: breaking settings/config-key change → minor; fixes/UI polish → patch.
-3. Build-verify (loop above), commit with a
+3. Build-verify (loop above) **and run the test suite** (see "Tests" below), commit with a
    `Co-Authored-By: Claude <model> <noreply@anthropic.com>` trailer, push `main`.
 4. `gh release create vX.Y.Z --title vX.Y.Z --notes "…"` (gh must be authed as the repo owner).
 

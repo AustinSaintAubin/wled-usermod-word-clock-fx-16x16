@@ -7,7 +7,8 @@ sibling layouts/ directory. Runs two ways:
   "tools/gen_layouts.py") — PIO executes it as an SConscript before compiling
   the usermod, so the header is always regenerated from the layout files, for
   both symlink dev checkouts and git-fetched custom_usermods copies.
-- Standalone: `python3 tools/gen_layouts.py` (used by the host test harness).
+- Standalone: `python3 tools/gen_layouts.py` (this is what CI and
+  tools/test_grammar.py run).
 
 A malformed layout file fails the build with a clear error (both invalid JSON and
 structurally invalid words/letters). The header is only rewritten when its content
@@ -54,12 +55,30 @@ def c_escape(line):
 # letting the device fall back to the embedded 16x16 at runtime. Role tokens are
 # NOT checked here (that list lives in the C++ and would drift); the device parse
 # reports an unknown role. Mirrors the bounds checks in parseLayoutDoc().
+def dims(doc):
+    """Grid size, accepting the short w/h aliases the firmware also takes
+    (parseLayoutDoc: `doc["width"] | (doc["w"] | 0)`). Returns (None, None) when
+    neither form is present so the caller can report a missing key."""
+    w = doc.get("width", doc.get("w"))
+    h = doc.get("height", doc.get("h"))
+    return w, h
+
+
 def validate(name, doc):
-    w, h = doc["width"], doc["height"]
+    w, h = dims(doc)
     if not isinstance(w, int) or not isinstance(h, int) or not (1 <= w <= WCFX_MAX_W) or not (1 <= h <= WCFX_MAX_H):
         die("layouts/%s: width/height must be ints in 1..%d (got %rx%r)" % (name, WCFX_MAX_W, w, h))
     if doc["grammar"] not in ("five", "exact"):
         die("layouts/%s: grammar must be 'five' or 'exact' (got %r)" % (name, doc["grammar"]))
+    # "name" is the settings-dropdown label and "link" its docs URL. Neither is
+    # required by the device parser (it falls back to the filename), but a stock
+    # layout shipping without a label is always a mistake.
+    label = doc.get("name")
+    if not isinstance(label, str) or not label.strip():
+        die("layouts/%s: 'name' must be a non-empty string (it labels the settings dropdown)" % name)
+    link = doc.get("link", "")
+    if not isinstance(link, str):
+        die("layouts/%s: 'link' must be a string URL (got %r)" % (name, link))
     words = doc["words"]
     if not isinstance(words, list) or not (1 <= len(words) <= 96):
         die("layouts/%s: 'words' must be an array of 1..96 entries" % name)
@@ -86,6 +105,7 @@ if not files:
     die("no layout files found in %s" % LAYOUT_DIR)
 
 default_file = None  # exactly one layout must carry "default": true
+seen_names = {}      # dropdown label -> filename, to catch duplicates
 
 out = [
     "// AUTO-GENERATED from layouts/*.json by gen_layouts.py - DO NOT EDIT.",
@@ -104,10 +124,19 @@ for i, path in enumerate(files):
         doc = json.loads(text)
     except Exception as e:
         die("layouts/%s is not valid JSON: %s" % (name, e))
-    for key in ("width", "height", "grammar", "words"):
+    if dims(doc) == (None, None) or dims(doc)[0] is None or dims(doc)[1] is None:
+        die("layouts/%s is missing the grid size ('width'/'height', or the short 'w'/'h')" % name)
+    for key in ("grammar", "words"):
         if key not in doc:
             die("layouts/%s is missing required key '%s'" % (name, key))
     validate(name, doc)
+    # Dropdown labels must stay distinguishable: the settings page lists faces by
+    # "name", so two files sharing one gives the user an unpickable duplicate.
+    label = doc["name"]
+    if label in seen_names:
+        die("layouts/%s and layouts/%s share the name %r - the settings dropdown "
+            "would show two identical entries" % (seen_names[label], name, label))
+    seen_names[label] = name
     if "default" in doc:
         if not isinstance(doc["default"], bool):
             die("layouts/%s: 'default' must be true/false (got %r)" % (name, doc["default"]))

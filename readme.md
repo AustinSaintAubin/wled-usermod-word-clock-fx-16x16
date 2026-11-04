@@ -10,8 +10,8 @@ It shows the time in English with **exact-minute** phrasing plus the period of d
 `IT IS TWENTY ONE MINUTES PAST SEVEN IN THE EVENING`.
 
 Word **layouts are JSON files** (`wcfx-*.json`) on the WLED filesystem, selectable in the
-usermod settings. Four stock faces ship built in — the machine-validated **16×16 MK3**
-in two connector variants (*until*/*to*, default: *until*), the original **16×16 MK1**,
+usermod settings. Three stock faces ship built in — the machine-validated **16×16 MK3**
+(default; prints both UNTIL and TO, picked by the **Connector** setting), the original **16×16 MK1**,
 and the **11×10 "WordClock 2022"** with 5-minute phrasing — and you can add your own by
 uploading a file — see [Layouts](#layouts).
 
@@ -38,12 +38,24 @@ uploading a file — see [Layouts](#layouts).
 ## Tools
 - [Reticle - Letter Grid Layout Tool](./tools/reticle.html) ([Live Preview](https://htmlpreview.github.io/?https://github.com/AustinSaintAubin/wled-usermod-word-clock-fx-16x16/blob/main/tools/reticle.html))
   - [The League of Moveable Type - BLACKOUT](https://www.theleagueofmoveabletype.com/blackout)
-- Face validator — `python3 tools/wcfx_validate_run.py` checks every 16×16 exact-minute
-  face across all 1,440 minutes (word coverage, spelling, reading order, separation).
-  Run it after any layout edit; to run it automatically on every firmware build, set
-  `custom_wcfx_validate = true` in your `platformio_override.ini` (or one-off:
-  `WCFX_VALIDATE=1 pio run ...`). Structural checks (bounds/schema) always run at build
-  via `tools/gen_layouts.py`.
+- Face validator — `python3 tools/wcfx_validate_run.py` checks every face that carries a
+  `letters` grid, in both grammars, across all 1,440 minutes (word coverage, spelling,
+  reading order, separation). Run it after any layout edit; to run it automatically on every
+  firmware build, set `custom_wcfx_validate = true` in your `platformio_override.ini` (or
+  one-off: `WCFX_VALIDATE=1 pio run ...`). Structural checks (bounds/schema) always run at
+  build via `tools/gen_layouts.py`.
+- Grammar parity test — `python3 tools/test_grammar.py` compiles the usermod's actual
+  `wcfxBuildMask()` for your computer and checks it against the validator's Python model of
+  the same grammar, over every face × 1,440 minutes × 4 period modes × 2 connectors × two temperature bands.
+  It's what keeps the validator honest: without it, changing the C++ grammar would leave the
+  validator checking the old sentence and still reporting PASS. Needs `g++`, or falls back to
+  `podman run docker.io/library/gcc:14`.
+- Settings-page JS check — `python3 tools/check_settings_js.py` reconstructs the JavaScript
+  the usermod injects into its settings page and parses it, catching the unbalanced quote
+  that would otherwise make every field render as raw text. Syntax only; still load the page
+  in a browser after UI changes.
+- All of these run automatically on push/PR via
+  [GitHub Actions](.github/workflows/validate.yml) — no hardware needed.
 
 ## Hardware
 - Controller: Wemos Lolin32 w/ SSD1306 64x128 (its what I had on-hand... recommend newer esp32 controllers)
@@ -86,10 +98,10 @@ A 16×16 RGBW LED matrix occupies the center of the display for the word clock f
 ### Layout MK3 (Words)
 
 The MK3 face is a machine-validated redesign of the MK1/MK2 layout with a **dual
-connector**: both UNTIL and TO are printed on the panel, and two otherwise-identical
-layout files let you switch phrasing from the Layout dropdown — no reflash, no new
-faceplate. It supports both period-of-day display modes (MORNING/AFTERNOON/EVENING/AT
-NIGHT words **and** AM/PM tiles) plus the full temperature scale (`& COLD / COOL / WARM
+connector**: both UNTIL and TO are printed on the panel, and the **Connector** setting
+switches the phrasing — no reflash, no new faceplate. It carries both period-of-day
+styles (MORNING/AFTERNOON/EVENING/AT NIGHT words **and** AM/PM tiles; the **Period of
+day** setting picks words, AM/PM, both, or neither) plus the full temperature scale (`& COLD / COOL / WARM
 / HOT`). Every one of the 1,440 minutes of the day is verified programmatically for word
 coverage, strict reading order, and lit-word separation
 ([`tools/wcfx_validate_run.py`](tools/wcfx_validate_run.py)). Letter economy comes from
@@ -98,7 +110,7 @@ shared-letter chains (`FIVELEVEN`, `EIGHTEN`, `SEVENINE`, `TWONE`) and embedded 
 `UNTILL` typo is gone. The dark letters are not random — the panel hides KISS, PASTIMES,
 ACQUARTER, ENDURE, `UNTIL TO TOO`, `OCLOCK WIND THE CAT`, the designer's initials, and a
 reserved **IT IS DONE** phrase awaiting a future firmware role (full list in
-[`layouts/wcfx-16x16-mk3-handoff.md`](layouts/wcfx-16x16-mk3-handoff.md)).
+[`layouts/wcfx-16x16-mk3-notes.md`](layouts/wcfx-16x16-mk3-notes.md)).
 
 |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |   |
 | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - |
@@ -176,7 +188,7 @@ default `USERMOD_ID_UNSPECIFIED`.) See the WLED docs:
    custom_usermods = https://github.com/AustinSaintAubin/wled-usermod-word-clock-fx-16x16.git#main
    ```
    PlatformIO fetches it automatically — no manual copy and no git submodule needed. The `wled-`
-   library name is auto-recognized as a usermod. Pin a release with `#v1.8.0` instead of `#main`
+   library name is auto-recognized as a usermod. Pin a release with `#v1.10.1` instead of `#main`
    if you prefer a fixed version. For local development you can instead point at a checkout:
    `custom_usermods = symlink:///absolute/path/to/wled-usermod-word-clock-fx-16x16`.
 3. Build & flash for your ESP32 (Wemos Lolin32).
@@ -189,6 +201,8 @@ repo root as `platformio_override.ini` and adjust.
 An example preset set [`examples/wled_presets.example.json`](examples/wled_presets.example.json) is also included
 (a "Wordclock" preset plus the per-weather presets the table maps to) — import it via WLED's
 **Presets → Backup/Restore** to get a working starting point.
+[`examples/wled_preset.example.json`](examples/wled_preset.example.json) is the single
+"Wordclock" segment preset on its own, if you only want that one.
 
 ## Usage
 
@@ -206,8 +220,15 @@ An example preset set [`examples/wled_presets.example.json`](examples/wled_prese
      "Transition: x.x s" control), so words fade in/out instead of snapping. Set the
      transition to 0 for instant changes.
 4. Usermod settings: `enabled` (registers the effect; reboot to apply),
-   `showPeriodOfDay` (toggle the MORNING/AFTERNOON/EVENING/NIGHT — or AM/PM — words),
-   the `Layout` selector below, and the temperature options.
+   `Period of day` (`periodMode`: **Off**, **Words** — IN THE MORNING/AFTERNOON/EVENING,
+   AT NIGHT — **AM/PM**, or **Both**; default Words. Words or AM/PM alone falls back to
+   the other on a face that lacks it, so the 11×10 shows AM/PM under Words. Both suits
+   faces where AM/PM sits apart from the period words; on MK3 the AM/PM tiles print before
+   MORNING/AFTERNOON/EVENING, so it reads "IN THE PM EVENING"),
+   `Connector` (`connector`: **Until** or **To** for the "to the hour" half; default Until;
+   a face that prints only one uses it), the `Layout` selector below, and the temperature
+   options. Upgrading from a version with the old `showPeriodOfDay` checkbox maps on → Words
+   and off → Off.
 
 ### Layouts
 
@@ -223,10 +244,14 @@ from the firmware copies in one shot (user-named layout files are never touched)
 
 | File | Grammar | Notes |
 | ---- | ------- | ----- |
-| `wcfx-16x16-mk3-until.json` (default) | exact minute | The MK3 face with UNTIL phrasing ("TEN MINUTES UNTIL EIGHT"). Period words + AM/PM tiles + temperature words. |
-| `wcfx-16x16-mk3-to.json` | exact minute | The same MK3 panel with TO phrasing ("TEN MINUTES TO EIGHT") — both connectors are printed on the face, so **picking the file picks the phrasing**. |
+| `wcfx-16x16-mk3.json` (default) | exact minute | The MK3 face. Both connectors are printed, so the **Connector** setting picks "TEN MINUTES UNTIL EIGHT" or "TEN MINUTES TO EIGHT". Period words + AM/PM tiles + temperature words. |
 | `wcfx-16x16-mk1.json` | exact minute | The original MK1/MK2 face documented above; period-of-day + temperature words. |
-| `wcfx-11x10.json` | 5-minute steps | The popular [WordClock 2022](https://www.printables.com/model/311949-wordclock-2022) face; AM/PM tiles (shown when `showPeriodOfDay` is on). |
+| `wcfx-11x10.json` | 5-minute steps | The popular [WordClock 2022](https://www.printables.com/model/311949-wordclock-2022) face; AM/PM tiles (shown for every `Period of day` setting except Off). |
+
+Before v1.10.1 the MK3 face shipped as two files, `wcfx-16x16-mk3-until.json` and
+`wcfx-16x16-mk3-to.json`. On first boot of v1.10.1 they are renamed to `….json.bak` (off the
+dropdown, but any `/edit` changes are kept), and a saved selection of either moves to
+`wcfx-16x16-mk3.json` — the `-to` one also sets Connector to To.
 
 **Add your own face**: upload any `wcfx-<something>.json` via the `/edit` page (like
 `ledmap.json`), then pick it in the dropdown. The stock files double as templates — the
@@ -257,9 +282,12 @@ canonical copies live in [`layouts/`](layouts/), which the firmware embeds at bu
   `until` is an alias of `to`; `amp` is a legacy alias of `and`. Repeating a role
   makes a multi-segment word (all segments light). Roles the grammar wants but the layout
   lacks are simply skipped.
-- After editing a file, either save the usermod settings again, reboot, or send
-  `{"WordClockFx":{"reloadLayout":true}}` to the JSON API. Errors fall back to the built-in
-  16×16 and are reported on the **Info** page.
+- After editing a file, press **Reload** next to the Layout dropdown (or reboot, or send
+  `{"WordClockFx":{"reloadLayout":true}}` to the JSON API). Saving the settings only re-reads
+  the file when you actually picked a *different* layout — parsing one costs an 8 KB
+  allocation, so it no longer happens on every unrelated save. Errors fall back to the
+  built-in default face and are reported on the **Info** page; a file that won't parse at all
+  is listed in the dropdown as `(bad JSON)`.
 
 Positioning: the layout draws from the **segment's top-left**. If the word face doesn't fill
 the whole matrix (e.g. an 11×10 face padded into a 12×12 matrix), frame it with the segment's
@@ -278,9 +306,10 @@ effect's own colour/palette**.
 ### Grammar (exact-minute layouts)
 - On the hour: `IT IS <hour> O'CLOCK`
 - 1–30 past: `IT IS <minutes> MINUTES PAST <hour>` (`A QUARTER PAST` at :15, `HALF PAST` at :30)
-- 31–59: `IT IS <minutes> MINUTES UNTIL <next hour>` (`A QUARTER UNTIL` at :45)
-- Period: `IN THE MORNING` (00–11), `IN THE AFTERNOON` (12–16), `IN THE EVENING` (17–20),
-  `AT NIGHT` (21–23).
+- 31–59: `IT IS <minutes> MINUTES UNTIL <next hour>` (`A QUARTER UNTIL` at :45; `TO`
+  instead of `UNTIL` with Connector = To)
+- Period (`Period of day` = Words or Both): `IN THE MORNING` (00–11), `IN THE AFTERNOON`
+  (12–16), `IN THE EVENING` (17–20), `AT NIGHT` (21–23). `AM`/`PM` with AM/PM or Both.
 - Midnight: when the layout has a `midnight` tile, exactly 00:00 reads `IT IS MIDNIGHT`
   (no `O'CLOCK`, no period words — it stands alone). Times *around* midnight deliberately say
   `... PAST TWELVE` / `... UNTIL TWELVE` instead: on the stock 16×16 face the MIDNIGHT tile
@@ -290,7 +319,8 @@ effect's own colour/palette**.
 ### Grammar (5-minute layouts)
 - On the step: `IT IS <hour> O'CLOCK`, `FIVE/TEN/A QUARTER/TWENTY/TWENTY FIVE PAST <hour>`,
   `HALF PAST <hour>`, then `... TO <next hour>`; minutes are **floored** to the step.
-- `AM`/`PM` lights when `showPeriodOfDay` is on (layouts with those tiles).
+- `AM`/`PM` lights unless `Period of day` is Off (layouts with those tiles; Words falls
+  back to them on a face without period words).
 
 ## Settings
 
@@ -325,8 +355,16 @@ The current temperature + weather state is shown on the WLED **Info** page.
 
 ### Weather (Open-Meteo, built in)
 Turn on `fetchWeather` to pull the current outdoor temperature and condition from
-[Open-Meteo](https://open-meteo.com) (free, no API key) every `fetchMinutes` (default 15).
-Plain HTTP, so no TLS library / `lib_deps`.
+[Open-Meteo](https://open-meteo.com) (free, no API key) every `fetchMinutes` (default 15,
+clamped to 1–1440). Plain HTTP, so no TLS library / `lib_deps`.
+
+Fetches happen on the render task, so a fetch that can't complete stalls the display while it
+waits. Failures back off (1 → 2 → 4 → 8 → 16 min) rather than retrying every minute, and only
+one blocking request is made per pass. **DNS is the one part that can't be bounded from a
+usermod** — an unresolvable host can hold the clock for ~15 s per attempt regardless — so if
+the display stutters periodically, check that the device's DNS actually resolves. When a fetch
+has never succeeded the **Info** page says why (`never (place not found)`,
+`never (cannot reach server)`, …) instead of a bare `never`.
 
 > **HTTPS is not available on this firmware.** The WLED ESP32 framework
 > (Tasmota's platform-espressif32) is built with mbedTLS **TLS disabled**

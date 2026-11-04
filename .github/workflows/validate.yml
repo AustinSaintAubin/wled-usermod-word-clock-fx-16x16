@@ -1,0 +1,47 @@
+# Layout + grammar checks. No hardware and no WLED checkout needed: the layouts are
+# plain JSON, and the grammar test slices the relevant section out of the usermod and
+# compiles it for the host. A full firmware build still has to happen in a WLED tree
+# (see AGENTS.md), so that is deliberately not attempted here.
+name: validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  layouts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      # Structural validation + regenerates the embedded header. Same script PlatformIO
+      # runs via library.json's extraScript, so a layout that fails here fails the build.
+      - name: Embed and structurally validate layouts
+        run: python3 tools/gen_layouts.py
+
+      # The generated header is gitignored, but it must be reproducible: if this step
+      # finds a diff, something else is writing into the tree.
+      - name: Working tree is clean after generation
+        run: git diff --exit-code
+
+      # C1-C4 over all 1440 minutes for every face carrying a letter grid.
+      - name: Validate faces
+        run: python3 tools/wcfx_validate_run.py
+
+      # Compiles the real wcfxBuildMask() and diffs it against the Python model that
+      # wcfx_validate.py uses, so the two grammars cannot drift apart unnoticed.
+      # GitHub runners have g++, so this needs no container.
+      - name: C++/Python grammar parity
+        run: python3 tools/test_grammar.py
+
+      # The settings UI is JS emitted as C++ string literals; one unbalanced quote makes
+      # every field on /settings/um render raw, and a firmware build cannot detect it.
+      # Runners have node.
+      - name: Settings-page JS syntax
+        run: python3 tools/check_settings_js.py

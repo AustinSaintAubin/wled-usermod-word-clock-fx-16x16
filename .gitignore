@@ -10,4 +10,9 @@ layouts/_wcfx_layouts.generated.h
 *.swp
 
 # Python artifacts
-*/__pycache__/*
+__pycache__/
+*.pyc
+
+# Host grammar-test build artifacts (tools/test_grammar.py cleans these up itself;
+# listed so an interrupted run can't leave them staged)
+._wcfx_grammar_harness.*

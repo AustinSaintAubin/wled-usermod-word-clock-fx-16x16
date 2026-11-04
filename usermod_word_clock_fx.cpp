@@ -10,8 +10,8 @@
 /*
  * Word Clock FX - RGBW matrix word clock as a WLED Effect (English, selectable layouts).
  *
- * Version : 1.8.0
- * Updated : 2026-07-24
+ * Version : 1.10.1
+ * Updated : 2026-11-04
  * Author  : Austin St. Aubin <austinsaintaubin@gmail.com>
  * Note    : Developed with AI assistance; validated by building against WLED.
  *
@@ -26,8 +26,8 @@
  * files on the WLED filesystem (add your own via the /edit page); the stock faces
  * (source of truth: the repo's layouts/ folder, embedded at build by tools/gen_layouts.py)
  * are seeded at boot if missing (delete one to restore stock):
- *   - wcfx-16x16-mk3-until.json / -to.json (default: until) — the MK3 face prints BOTH
- *     connectors, so picking the file in the Layout dropdown picks the phrasing
+ *   - wcfx-16x16-mk3.json (default) — the MK3 face prints BOTH connectors; the
+ *     Connector setting picks UNTIL or TO phrasing
  *   - wcfx-16x16-mk1.json exact-minute, the original MK1/MK2 panels
  *   - wcfx-11x10.json "WordClock 2022" (printables.com/model/311949), 5-minute + AM/PM
  * The settings dropdown lists every layout file by its "name" field, with a docs link
@@ -41,7 +41,7 @@
  * Temperature can also be pushed via the JSON API ({"WordClockFx":{"temp":N}}).
  */
 
-#define WCFX_VERSION "1.8.0"   // usermod_word_clock_fx
+#define WCFX_VERSION "1.10.1"   // usermod_word_clock_fx
 
 // ---- Layouts --------------------------------------------------------------------
 // A layout = grid dimensions + grammar style + a role-tagged word table. A word is a
@@ -54,9 +54,15 @@
 typedef uint32_t WcfxRow;   // one mask row, one bit per column
 #define WCFX_MAX_W 32
 #define WCFX_MAX_H 32
+// Ceiling on a layout's word table. Bounds the heap allocation parseLayoutDoc() makes
+// from a user-supplied file; the stock faces use 25-57 entries.
+#define WCFX_LAYOUT_MAX_WORDS 96
+// Arena for parsing one layout file. Sized by the largest stock face, not by feel: the
+// 16x16 MK3 files need well over 4k, so a 4096 doc silently fails to load them.
+#define WCFX_LAYOUT_DOC_BYTES 8192
 
 enum WcfxRole : uint8_t {
-  WR_IT, WR_IS, WR_A, WR_QUARTER, WR_HALF, WR_PAST, WR_TO,   // WR_TO doubles as UNTIL
+  WR_IT, WR_IS, WR_A, WR_QUARTER, WR_HALF, WR_PAST, WR_TO,
   WR_OCLOCK, WR_MINUTES, WR_AM, WR_PM,
   WR_IN, WR_THE, WR_AT, WR_MORNING, WR_AFTERNOON, WR_EVENING, WR_NIGHT,
   WR_AND, WR_COLD, WR_COOL, WR_WARM, WR_HOT,   // WR_AND = the '&' tile before a temp word
@@ -66,6 +72,7 @@ enum WcfxRole : uint8_t {
   WR_H1,                    // hours: WR_H1 + (h-1) for h = 1..12
   WR_H12 = WR_H1 + 11,
   WR_MIDNIGHT,              // optional MIDNIGHT tile: replaces "TWELVE" at/around 00:00
+  WR_UNTIL,                 // the UNTIL connector; a face may carry it, TO, or both
   WR_COUNT
 };
 
@@ -106,8 +113,16 @@ static inline WcfxLayoutWord wcfxWordAt(const WcfxLayout &L, uint8_t i) {
   return L.words[i];
 }
 
+// Period-of-day display: bit flags, so BOTH is WORDS|AMPM.
+enum WcfxPeriodMode : uint8_t {
+  WCFX_PERIOD_OFF = 0, WCFX_PERIOD_WORDS = 1, WCFX_PERIOD_AMPM = 2, WCFX_PERIOD_BOTH = 3
+};
+// "... MINUTES UNTIL EIGHT" vs "... MINUTES TO EIGHT".
+enum WcfxConnector : uint8_t { WCFX_CONN_UNTIL = 0, WCFX_CONN_TO = 1 };
+
 // Config/state mirrors maintained by the usermod, read by the (free) effect function.
-static bool    wcfx_showPeriod = true;
+static uint8_t wcfx_periodMode = WCFX_PERIOD_WORDS;
+static uint8_t wcfx_connector  = WCFX_CONN_UNTIL;
 static bool    wcfx_showTemp   = false;   // light a temperature word (if the layout has them)
 static uint8_t wcfx_tempBand   = 0;       // 0 none, 1 COLD, 2 COOL, 3 WARM, 4 HOT
 static const WcfxLayout *wcfx_layout    = &WCFX_LAYOUT_EMPTY;  // active layout
@@ -182,6 +197,32 @@ static void wcfxLightMinutesFive(WcfxRow *mask, const WcfxLayout &L, int val) {
   }
 }
 
+// Light the chosen connector (UNTIL or TO). A face printing only one of them uses that
+// one whatever the setting, so single-connector faces (MK1: UNTIL, 11x10: TO) never go
+// blank in the "to the hour" half.
+static void wcfxLightConnector(WcfxRow *mask, const WcfxLayout &L) {
+  const uint8_t want  = (wcfx_connector == WCFX_CONN_TO) ? WR_TO : WR_UNTIL;
+  const uint8_t other = (want == WR_TO) ? WR_UNTIL : WR_TO;
+  if (!wcfxLightRole(mask, L, want)) wcfxLightRole(mask, L, other);
+}
+
+// IN THE MORNING (00..11, after midnight is morning) / IN THE AFTERNOON (12..16) /
+// IN THE EVENING (17..20) / AT NIGHT (21..23). The noun goes first: its connectors only
+// light if the face actually has it, so a face can't show a stray "IN THE".
+// Returns whether the noun was lit (false = this face has no period word here).
+static bool wcfxLightPeriodWords(WcfxRow *mask, const WcfxLayout &L, int h24) {
+  const uint8_t noun = (h24 < 12) ? WR_MORNING : (h24 < 17) ? WR_AFTERNOON
+                     : (h24 < 21) ? WR_EVENING : WR_NIGHT;
+  if (!wcfxLightRole(mask, L, noun)) return false;
+  if (noun == WR_NIGHT) { wcfxLightRole(mask, L, WR_AT); }
+  else                  { wcfxLightRole(mask, L, WR_IN); wcfxLightRole(mask, L, WR_THE); }
+  return true;
+}
+
+static inline bool wcfxLightAmPm(WcfxRow *mask, const WcfxLayout &L, int h24) {
+  return wcfxLightRole(mask, L, (h24 < 12) ? WR_AM : WR_PM);
+}
+
 // Build the full active-letter bitmap from 24h hour and minute.
 static void wcfxBuildMask(WcfxRow *mask, const WcfxLayout &L, int h24, int m) {
   for (int y = 0; y < WCFX_MAX_H; y++) mask[y] = 0;
@@ -211,16 +252,20 @@ static void wcfxBuildMask(WcfxRow *mask, const WcfxLayout &L, int h24, int m) {
     h12 = hn % 12; if (h12 == 0) h12 = 12;
     if (five) wcfxLightMinutesFive(mask, L, 60 - mm);
     else      wcfxLightMinutesExact(mask, L, 60 - mm);
-    wcfxLightRole(mask, L, WR_TO);
+    wcfxLightConnector(mask, L);
     wcfxLightHour(mask, L, h12);     // ... UNTIL TWELVE at 23:31..23:59 (never MIDNIGHT: bad tile order)
   }
 
-  if (wcfx_showPeriod && !litMidnight) { // period of day based on real 24h hour; "IT IS MIDNIGHT" stands alone
-    if (h24 < 12)      { wcfxLightRole(mask, L, WR_IN); wcfxLightRole(mask, L, WR_THE); wcfxLightRole(mask, L, WR_MORNING); }   // 00..11 (after midnight is morning)
-    else if (h24 < 17) { wcfxLightRole(mask, L, WR_IN); wcfxLightRole(mask, L, WR_THE); wcfxLightRole(mask, L, WR_AFTERNOON); } // 12..16
-    else if (h24 < 21) { wcfxLightRole(mask, L, WR_IN); wcfxLightRole(mask, L, WR_THE); wcfxLightRole(mask, L, WR_EVENING); }   // 17..20
-    else               { wcfxLightRole(mask, L, WR_AT); wcfxLightRole(mask, L, WR_NIGHT); }                                     // 21..23
-    wcfxLightRole(mask, L, (h24 < 12) ? WR_AM : WR_PM);  // layouts with AM/PM tiles instead
+  // Period of day from the real 24h hour; "IT IS MIDNIGHT" stands alone. A single-kind
+  // mode falls back to the other kind on faces without it (Words on the 11x10, which has
+  // only AM/PM tiles), so the default setting shows *something* on every stock face.
+  const uint8_t pmode = wcfx_periodMode;
+  if (pmode != WCFX_PERIOD_OFF && !litMidnight) {
+    bool w = false, a = false;
+    if (pmode & WCFX_PERIOD_WORDS) w = wcfxLightPeriodWords(mask, L, h24);
+    if (pmode & WCFX_PERIOD_AMPM)  a = wcfxLightAmPm(mask, L, h24);
+    if (pmode == WCFX_PERIOD_WORDS && !w) wcfxLightAmPm(mask, L, h24);
+    if (pmode == WCFX_PERIOD_AMPM  && !a) wcfxLightPeriodWords(mask, L, h24);
   }
 
   if (wcfx_showTemp && wcfx_tempBand >= 1 && wcfx_tempBand <= 4) {
@@ -318,38 +363,96 @@ enum WxState : uint8_t {
   WX_ICE, WX_HAIL, WX_HEAT, WX_WIND, WX_SEVERE, WX_COUNT
 };
 
-// Config keys for the per-state presets, in WX_CLEAR..WX_SEVERE order (parallel to
-// preset[WX_CLEAR + i]). One table drives both addToConfig and readFromConfig so the
-// two directions can't drift. String literals live in flash on ESP32 (no RAM cost).
-static const char* const WCFX_PRESET_KEYS[WX_COUNT - WX_CLEAR] = {
-  "presetClear", "presetClouds", "presetFog", "presetDrizzle", "presetRain", "presetSnow",
-  "presetThunder", "presetIce", "presetHail", "presetHeat", "presetWind", "presetSevere"
+// The weather states, in WX_CLEAR..WX_SEVERE order (parallel to preset[WX_CLEAR + i]):
+// config key + display name, one row per state. This is the ONLY place the list lives.
+// It drives addToConfig, readFromConfig, stateName(), and — emitted as JS by
+// appendConfigData — both the settings preset table and its dropdown population. Those
+// last two used to be hand-written JS literals, so adding a state meant four edits that
+// could silently disagree; now it's one row here.
+// The corners in clockwise order, as indices into cbBtn[]/cbLed[] — which are stored
+// TL,TR,BL,BR (reading order), so the ring is NOT 0,1,2,3. Used for the dots' default
+// sweep and to rotate it to whichever corner dotStart names.
+static const uint8_t WCFX_CORNER_CW[4] = { 0, 1, 3, 2 };   // TL -> TR -> BR -> BL
+
+struct WcfxWxState { const char *key; const char *name; };
+static const WcfxWxState WCFX_WX[WX_COUNT - WX_CLEAR] = {
+  { "presetClear",   "clear"   }, { "presetClouds", "clouds" }, { "presetFog",   "fog"   },
+  { "presetDrizzle", "drizzle" }, { "presetRain",   "rain"   }, { "presetSnow",  "snow"  },
+  { "presetThunder", "thunder" }, { "presetIce",    "ice"    }, { "presetHail",  "hail"  },
+  { "presetHeat",    "heat"    }, { "presetWind",   "wind"   }, { "presetSevere","severe"}
+};
+
+// The Open-Meteo request, host + path + query, with %.4f slots for latitude/longitude.
+// Written once and used twice: fetchOpenMeteo() prefixes "http://" (this framework build
+// has TLS disabled) and the Info page's "view source" link prefixes "https://" (that one
+// is opened by the user's browser). Keeping the fields in one place is the point — when
+// the two were spelled out separately, adding a `current=` parameter to the request left
+// the link claiming the device had asked for something it hadn't.
+#define WCFX_OM_QUERY \
+  "api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f" \
+  "&current=temperature_2m,relative_humidity_2m,weather_code,wind_gusts_10m"
+
+// Why a weather fetch has never succeeded. Surfaced on the Info page (and so in the
+// settings status card) — a bare "never" made a wrong Place, a dead DNS and a rejected
+// response all look identical.
+enum WxErr : uint8_t {
+  WXE_NONE = 0, WXE_NOLOC, WXE_GEO, WXE_CONNECT, WXE_HTTP, WXE_JSON, WXE_FIELDS
 };
 
 // ---- Usermod: registers the effect, resolves temperature, drives weather/presets --
 class WordClockFxUsermod : public Usermod {
   private:
     bool enabled    = true;
-    bool showPeriod = true;
+    uint8_t periodMode = WCFX_PERIOD_WORDS;   // WcfxPeriodMode
+    uint8_t connector  = WCFX_CONN_UNTIL;     // WcfxConnector
     bool everConnected = false;   // first WiFi connect after boot has happened
 
     // Layout selection: a /wcfx-*.json filename in the FS root (stock faces are seeded).
-    String          layoutFile   = WCFX_DEFAULT_LAYOUT_FILE;   // from the "default": true layout
+    // Fixed buffer, not String — see the cross-task note on layoutName below; this one is
+    // written by readFromConfig (async_tcp) and read by applyLayout() on the loop task.
+    char            layoutFile[64] = WCFX_DEFAULT_LAYOUT_FILE; // from the "default": true layout
     // Double-buffered layout storage. parseLayoutDoc() builds the new face into the
-    // inactive slot, then atomically repoints wcfx_layout at it; the previously-active
-    // slot's word table is freed only on the NEXT swap. This is what keeps the effect
-    // safe: the render (loop task, core 1) binds `const WcfxLayout &L = *wcfx_layout`
-    // and reads L.words for a whole frame while a settings save (async_tcp task, core 0)
-    // runs parseLayoutDoc. An in-place free+overwrite would hand that live frame freed
-    // memory / a torn struct; deferring the free to the next swap (frames are ~ms; layout
-    // swaps are seconds apart, user-driven) guarantees no in-flight frame still reads it.
+    // inactive slot, then repoints wcfx_layout at it; the previously-active slot's word
+    // table is freed only on the NEXT swap, so the publish is a single pointer store and
+    // never a torn struct.
+    //
+    // What makes the deferred free safe is WHERE the swap runs, not how fast swaps
+    // arrive. Every caller of applyLayout() now goes through the layoutReloadReq flag
+    // below and lands in loop(); UsermodManager::loop() runs on the same task as
+    // strip.service() and *before* it, so no render frame can be in flight at that
+    // moment. (The earlier design applied layouts straight from the async_tcp task and
+    // argued swaps were "seconds apart, user-driven" — the JSON API doesn't enforce
+    // that. Two {"reloadLayout":true} POSTs in quick succession produced two swaps
+    // inside one frame's lifetime, and the second one freed the table that frame was
+    // still walking. It also published wcfx_layout across cores with no barrier.)
     WcfxLayout      layoutSlot[2] = { { 0,0,0,0,nullptr }, { 0,0,0,0,nullptr } };
     WcfxLayoutWord *slotWords[2]  = { nullptr, nullptr };  // heap table backing each slot
     uint8_t         activeSlot    = 0;
-    String          layoutName;               // "name" from the loaded layout file
-    String          layoutLink;               // "link" (docs URL) from the loaded layout file
-    String          layoutStatus;             // parse result (shown on the Info page)
-    uint8_t         wcfxEffectId = 255;       // effect id from strip.addEffect (gates minute dots)
+    // Deferred work, set from async_tcp (settings save / JSON API), drained in loop().
+    // Flags rather than a queue: a burst of requests collapses into one apply.
+    bool            layoutReloadReq = false;
+    bool            layoutReseedReq = false;
+    // Cross-task strings: written by the layout loader on the loop task, read by
+    // addToJsonInfo() — which WLED calls from async_tcp (/json/info) *and* from the loop
+    // task (the WebSocket/serial push). Fixed buffers rather than String: a String
+    // reallocating mid-read hands the reader a freed c_str(). These addresses never move,
+    // every write is a bounded snprintf, and the buffers start zeroed, so the worst a
+    // racing reader can see is a half-updated value that self-corrects on its next poll.
+    // NOTE: ArduinoJson copies a char* but *links* a const char* (adaptString ->
+    // store_by_copy vs store_by_address). They are added to the doc from non-const
+    // methods, so they decay to char* and are copied. Keep it that way — making one of
+    // those methods const would silently turn the copy into a dangling pointer.
+    char            layoutName[41]   = {0};   // "name" from the layout file (40 chars + NUL)
+    char            layoutLink[96]   = {0};   // "link" (docs URL) from the layout file
+    char            layoutStatus[112]= {0};   // parse result (shown on the Info page)
+    uint8_t         seedFails = 0;            // stock files that couldn't be written/renamed
+    // 255 is addEffect()'s "add failed" return *and* a value Segment::mode can never
+    // legally hold (setMode clamps it to < getModeCount()). Keeping it as the
+    // unregistered marker is fine, but effectActive() must reject it explicitly rather
+    // than lean on that clamp — a WLED-side change to mode's range would otherwise make
+    // every segment look like it was running this effect.
+    static constexpr uint8_t WCFX_FX_NONE = 255;
+    uint8_t         wcfxEffectId = WCFX_FX_NONE;  // from strip.addEffect (gates minute dots)
 
     // Temperature words. All thresholds/values are in °C (band selection compares °C);
     // tempFahrenheit only changes the Info-page display unit.
@@ -374,7 +477,10 @@ class WordClockFxUsermod : public Usermod {
     bool     useWledLocation = true;
     bool     weatherPresets  = false;
     uint16_t fetchMinutes    = 15;
-    String   place;                               // city or ZIP (used when not useWledLocation and set)
+    // Fixed buffers for the same cross-task reason as layoutName above: written by
+    // readFromConfig on async_tcp, read on the loop task by geocode()/useLat()/useLon()
+    // and by locationInfo() (which addToJsonInfo reaches from either task).
+    char     place[48] = {0};                     // city or ZIP (used when not useWledLocation and set)
     float    latOverride     = 0.0f;
     float    lonOverride     = 0.0f;
     float    heatAbove       = 35.0f;             // °C: temp >= this -> HEAT (clear/cloudy)
@@ -384,6 +490,9 @@ class WordClockFxUsermod : public Usermod {
     uint8_t  preset[WX_COUNT] = {};               // preset id per state (0 = none)
     uint8_t  wxState         = WX_UNKNOWN;
     uint8_t  lastApplied     = WX_UNKNOWN;
+    uint8_t  wxErr           = WXE_NONE;          // why the last/never-successful fetch failed
+    int16_t  wxHttpCode      = 0;                 // HTTP status behind WXE_HTTP/WXE_CONNECT
+    uint8_t  failStreak      = 0;                 // consecutive failures -> longer retry gap
     bool     firstFetchDone  = false;
     bool     forceFetch      = false;             // "Update now" request
     bool     fetchSoon       = false;             // scheduled shortly after a (re)connect
@@ -400,7 +509,7 @@ class WordClockFxUsermod : public Usermod {
     float    geoLat = 0.0f, geoLon = 0.0f;
     bool     geoDone = false;
     bool     geoFailed = false;                   // place could not be resolved
-    String   geoFor;                              // place string the geo* were resolved for
+    char     geoFor[48] = {0};                    // place string the geo* were resolved for
     unsigned long geoNextTry = 0;                 // earliest retry after a geocode failure
     static constexpr unsigned long GEO_RETRY_MS = 60UL * 60UL * 1000UL; // re-geocode a failed place at most hourly
 
@@ -429,13 +538,15 @@ class WordClockFxUsermod : public Usermod {
     // ring (as indices into cbBtn[]/cbLed[]) rotated to begin at dotStart, precomputed in
     // readFromConfig so the draw path stays a plain array walk. Default = from Top-Left.
     uint8_t  dotStart  = 0;                       // corner the dots count from (0=TL..3=BR)
-    uint8_t  dotSeq[4] = { 0, 1, 3, 2 };
+    uint8_t  dotSeq[4] = { WCFX_CORNER_CW[0], WCFX_CORNER_CW[1],
+                           WCFX_CORNER_CW[2], WCFX_CORNER_CW[3] };
     int      testLed  = -1;                        // settings "Test": light this pixel briefly
     unsigned long testLedUntil = 0;
 
     static const char _name[];
     static const char _enabled[];
-    static const char _showPeriod[];
+    static const char _periodMode[];
+    static const char _connector[];
     static const char _layout[];
     static const char _minuteDots[];
     static const char _showTemp[];
@@ -453,7 +564,7 @@ class WordClockFxUsermod : public Usermod {
     static const char _presets[];
     static const char _heatAbove[];
     static const char _windAbove[];
-    // Per-state preset keys are in WCFX_PRESET_KEYS[] (file scope), not individual statics.
+    // Per-state preset keys are in WCFX_WX[] (file scope), not individual statics.
 
     uint8_t bandFor(float t) const {
       if (!showTemp) return 0;
@@ -462,6 +573,13 @@ class WordClockFxUsermod : public Usermod {
       if (t < thrWarmHot)  return 3; // WARM
       return 4;                      // HOT
     }
+
+    // Reject anything that can't be an outdoor temperature, in °C. NaN and ±inf fail both
+    // comparisons, which is the point: a JSON float overflow (e.g. 1e39) reaches here as
+    // inf, and inf loses every comparison in bandFor(), pinning the band to HOT for the
+    // full 30-minute LIVE_TTL. A non-numeric JSON value coerces to 0.0 and would read as
+    // a perfectly plausible 0 °C, so the lower bound matters too.
+    static bool saneTempC(float c) { return c > -100.0f && c < 100.0f; }
 
     // All temperatures are kept in °C internally (thresholds, manualTemp, liveTemp, curTemp);
     // the fahrenheit flag only affects the Info-page display.
@@ -477,12 +595,12 @@ class WordClockFxUsermod : public Usermod {
     // even with "use WLED location" ticked when WLED's coords are 0,0.
     float useLat() const {
       if (useWledLocation && wledLocSet()) return latitude;
-      if (place.length())                  return geoDone ? geoLat : 0.0f;
+      if (place[0])                        return geoDone ? geoLat : 0.0f;
       return latOverride;
     }
     float useLon() const {
       if (useWledLocation && wledLocSet()) return longitude;
-      if (place.length())                  return geoDone ? geoLon : 0.0f;
+      if (place[0])                        return geoDone ? geoLon : 0.0f;
       return lonOverride;
     }
 
@@ -499,19 +617,21 @@ class WordClockFxUsermod : public Usermod {
     // Resolve place (city or ZIP) -> lat/lon via the Open-Meteo geocoding API.
     // Open-Meteo only matches the bare name, so drop any ", State/Country" qualifier.
     void geocode() {
-      geoFor = place; geoDone = false; geoFailed = false;
+      strlcpy(geoFor, place, sizeof(geoFor));
+      geoDone = false; geoFailed = false;
       String name = place;
       int comma = name.indexOf(',');
       if (comma >= 0) name = name.substring(0, comma);
       name.trim();
-      if (!name.length()) { geoFailed = true; return; }
+      if (!name.length()) { geoFailed = true; wxErr = WXE_GEO; return; }
       WiFiClient client;
       HTTPClient http;
       String url = F("http://geocoding-api.open-meteo.com/v1/search?count=1&name=");
       url += urlEncode(name);
-      if (!http.begin(client, url)) { geoFailed = true; return; }
-      http.setTimeout(2000);                 // cap how long this blocks loop(); only runs when Place changes
-      if (http.GET() == HTTP_CODE_OK) {
+      if (!http.begin(client, url)) { geoFailed = true; wxErr = WXE_CONNECT; return; }
+      httpTimeouts(http);                    // cap how long this blocks loop()
+      const int code = http.GET();
+      if (code == HTTP_CODE_OK) {
         String payload = http.getString();
         StaticJsonDocument<96> filter;
         filter["results"][0]["latitude"]  = true;
@@ -527,25 +647,42 @@ class WordClockFxUsermod : public Usermod {
         }
       }
       http.end();
-      if (!geoDone) { geoFailed = true; geoNextTry = millis() + GEO_RETRY_MS; }
+      if (!geoDone) {
+        geoFailed = true; geoNextTry = millis() + GEO_RETRY_MS;
+        // Distinguish "the place isn't in their database" from "we never reached it":
+        // a 200 that yielded no coordinates is a bad Place, anything else is transport.
+        wxErr = (code == HTTP_CODE_OK) ? WXE_GEO : WXE_CONNECT;
+        wxHttpCode = (int16_t)code;
+      }
     }
 
     static const char* stateName(uint8_t s) {
-      switch (s) {
-        case WX_CLEAR:   return "clear";
-        case WX_CLOUDS:  return "clouds";
-        case WX_FOG:     return "fog";
-        case WX_DRIZZLE: return "drizzle";
-        case WX_RAIN:    return "rain";
-        case WX_SNOW:    return "snow";
-        case WX_THUNDER: return "thunder";
-        case WX_ICE:     return "ice";
-        case WX_HAIL:    return "hail";
-        case WX_HEAT:    return "heat";
-        case WX_WIND:    return "wind";
-        case WX_SEVERE:  return "severe";
-        default:         return "--";
+      if (s < WX_CLEAR || s >= WX_COUNT) return "--";   // WX_UNKNOWN and anything bogus
+      return WCFX_WX[s - WX_CLEAR].name;
+    }
+
+    // Short reason for a weather fetch that has never succeeded (Info page).
+    static const char* errName(uint8_t e) {
+      switch (e) {
+        case WXE_NOLOC:   return "no location set";
+        case WXE_GEO:     return "place not found";
+        case WXE_CONNECT: return "cannot reach server";
+        case WXE_HTTP:    return "server error";
+        case WXE_JSON:    return "bad response";
+        case WXE_FIELDS:  return "missing fields";
+        default:          return "no attempt yet";
       }
+    }
+
+    // Both HTTP callers run on the render task, so an unresponsive host freezes the LEDs.
+    // setTimeout() only bounds each *read*; HTTPClient keeps a separate connect timeout
+    // that defaults to 5 s. DNS is the remaining floor — hostByName can block ~14-16 s
+    // and is not settable from here — which is why fetch() also backs off after failures.
+    static void httpTimeouts(HTTPClient &http) {
+      http.setTimeout(2000);
+    #ifndef ESP8266
+      http.setConnectTimeout(1500);   // ESP8266's HTTPClient has no equivalent
+    #endif
     }
 
     // Map a WMO weather interpretation code to a weather state.
@@ -591,7 +728,7 @@ class WordClockFxUsermod : public Usermod {
     }
 
     // Map a role token from a layout file to a WcfxRole; -1 if unknown.
-    // Fixed names are in WcfxRole enum order; "until" aliases "to"; mN/hN are numeric.
+    // Fixed names are in WcfxRole enum order; mN/hN are numeric.
     static int roleFromToken(const char *t) {
       static const char* const names[] = {
         "it","is","a","quarter","half","past","to","oclock","minutes","am","pm",
@@ -600,7 +737,7 @@ class WordClockFxUsermod : public Usermod {
       };
       for (unsigned i = 0; i < sizeof(names)/sizeof(names[0]); i++)
         if (!strcmp(t, names[i])) return (int)i;
-      if (!strcmp(t, "until"))    return WR_TO;
+      if (!strcmp(t, "until"))    return WR_UNTIL;
       if (!strcmp(t, "amp"))      return WR_AND;   // legacy token for the '&' tile
       if (!strcmp(t, "midnight")) return WR_MIDNIGHT;
       if ((t[0] == 'm' || t[0] == 'h') && t[1] >= '0' && t[1] <= '9') {
@@ -611,6 +748,32 @@ class WordClockFxUsermod : public Usermod {
         } else if (n >= 1 && n <= 12) return WR_H1 + (n - 1);
       }
       return -1;
+    }
+
+    // Set the layout status line (Info page). printf-style into the fixed buffer, so it
+    // is always bounded and NUL-terminated; callers pass a PSTR so the text stays in
+    // flash. Replaces the String concatenation this used to do — see layoutStatus.
+    void setStatus(PGM_P fmt, ...) {
+      va_list ap;
+      va_start(ap, fmt);
+      vsnprintf_P(layoutStatus, sizeof(layoutStatus), fmt, ap);
+      va_end(ap);
+    }
+
+    // Copy src into a fixed buffer, dropping the characters that could break the Info
+    // page's innerHTML render — a crafted layout file must not be able to inject markup
+    // or script — plus any control characters. Truncation is safe: a clipped value still
+    // sits inside its quotes. This is the char* twin of wcfxJsSan() below, which does the
+    // same job for the settings-page JS; keep the two character sets in step.
+    static void wcfxCopySan(char *dst, size_t n, const char *src) {
+      if (!n) return;
+      size_t o = 0;
+      for (size_t i = 0; src && src[i] && o < n - 1; i++) {
+        const char c = src[i];
+        if (c == '"' || c == '<' || c == '>' || (uint8_t)c < 0x20) continue;
+        dst[o++] = c;
+      }
+      dst[o] = '\0';
     }
 
     // Sanitize a string for embedding in the settings-page JS: one weird layout file
@@ -634,9 +797,8 @@ class WordClockFxUsermod : public Usermod {
 
     // Shared back half of the layout loaders: validate the parsed JSON and swap it in.
     // On success the heap word table replaces the previous one (wcfx_layout is repointed
-    // to a safe layout BEFORE the old table is freed — never dangling; settings saves run
-    // in the async_tcp task while the effect renders from loop). On failure the currently
-    // active layout is left untouched and layoutStatus carries the error.
+    // to a safe layout BEFORE the old table is freed — never dangling). On failure the
+    // currently active layout is left untouched and layoutStatus carries the error.
     bool parseLayoutDoc(JsonDocument &doc, const char *src) {
       const int w = doc["width"]  | (doc["w"] | 0);   // short keys accepted for compat
       const int h = doc["height"] | (doc["h"] | 0);
@@ -644,19 +806,19 @@ class WordClockFxUsermod : public Usermod {
       uint8_t grammar;
       if      (strcmp(gs, "five")  == 0) grammar = WCFX_GRAM_FIVE;
       else if (strcmp(gs, "exact") == 0) grammar = WCFX_GRAM_EXACT;
-      else { layoutStatus = F("error: grammar must be 'five' or 'exact'"); return false; }
+      else { setStatus(PSTR("error: grammar must be 'five' or 'exact'")); return false; }
       if (w < 1 || w > WCFX_MAX_W || h < 1 || h > WCFX_MAX_H) {
-        layoutStatus = String(F("error: width/height out of range (1..")) + WCFX_MAX_W + ')';
+        setStatus(PSTR("error: width/height out of range (1..%d)"), WCFX_MAX_W);
         return false;
       }
       JsonArray words = doc["words"];
-      if (words.isNull() || words.size() < 1 || words.size() > 96) {
-        layoutStatus = F("error: 'words' must be an array of 1..96 entries");
+      if (words.isNull() || words.size() < 1 || words.size() > WCFX_LAYOUT_MAX_WORDS) {
+        setStatus(PSTR("error: 'words' must be an array of 1..%d entries"), WCFX_LAYOUT_MAX_WORDS);
         return false;
       }
 
       WcfxLayoutWord *tbl = new (std::nothrow) WcfxLayoutWord[words.size()];
-      if (!tbl) { layoutStatus = F("error: out of memory"); return false; }
+      if (!tbl) { setStatus(PSTR("error: out of memory")); return false; }
       uint8_t n = 0;
       for (JsonVariant v : words) {
         JsonArray e = v.as<JsonArray>();
@@ -664,33 +826,32 @@ class WordClockFxUsermod : public Usermod {
         const int role = tok ? roleFromToken(tok) : -1;
         const int x = e[1] | -1, y = e[2] | -1, len = e[3] | -1;
         if (role < 0 || x < 0 || y < 0 || len < 1 || x + len > w || y >= h) {
-          layoutStatus = String(F("error: word ")) + n + F(" ('") + (tok ? tok : "?") + F("') invalid");
+          setStatus(PSTR("error: word %u ('%s') invalid"), (unsigned)n, tok ? tok : "?");
           delete[] tbl;
           return false;
         }
         tbl[n++] = { (uint8_t)role, (uint8_t)x, (uint8_t)y, (uint8_t)len };
       }
-      layoutName = doc["name"] | src;    // display name; falls back to the source label
-      layoutLink = doc["link"] | "";     // docs URL for the Info page / settings link
-      // Both render into the Info page via innerHTML — strip HTML-significant chars so a
-      // crafted layout file can't inject markup/script, and cap the name so it can't
-      // overflow the Info panel (settings-page side is sanitized separately by wcfxJsSan).
-      layoutName.replace("\"", ""); layoutName.replace("<", ""); layoutName.replace(">", "");
-      if (layoutName.length() > 40) layoutName = layoutName.substring(0, 40);
-      layoutLink.replace("\"", ""); layoutLink.replace("<", "");  // injection-safe
+      // Display name (falls back to the source label) + docs URL. Both render into the
+      // Info page via innerHTML, so wcfxCopySan strips the HTML-significant characters;
+      // layoutName's buffer size is itself the length cap that keeps it from overflowing
+      // the Info panel. The settings-page side is sanitized separately by wcfxJsSan.
+      wcfxCopySan(layoutName, sizeof(layoutName), doc["name"] | src);
+      wcfxCopySan(layoutLink, sizeof(layoutLink), doc["link"] | "");
 
       // Publish the new face into the inactive slot, then repoint. The word table that
-      // backs the slot we're about to overwrite belonged to the buffer-before-last, so no
-      // effect frame still references it — freeing it here is the deferred free (see the
-      // layoutSlot[] declaration). The active slot / wcfx_layout stay valid until the
-      // single-pointer publish below, so a concurrent render never sees a half-built face.
+      // backs the slot we're about to overwrite belonged to the buffer-before-last, and
+      // this runs on the render task outside strip.service() (see the layoutSlot[]
+      // declaration), so no effect frame references either one — freeing it here is the
+      // deferred free. The active slot / wcfx_layout stay valid until the single-pointer
+      // publish below, so a half-built face is never observable.
       const uint8_t next = activeSlot ^ 1;
       delete[] slotWords[next];
       slotWords[next]  = tbl;
       layoutSlot[next] = { (uint8_t)w, (uint8_t)h, grammar, n, tbl };
       wcfx_layout = &layoutSlot[next];
       activeSlot  = next;
-      layoutStatus = String(F("ok: ")) + n + F(" words, ") + w + 'x' + h + ' ' + gs;
+      setStatus(PSTR("ok: %u words, %dx%d %s"), (unsigned)n, w, h, gs);
       return true;
     }
 
@@ -703,66 +864,95 @@ class WordClockFxUsermod : public Usermod {
     }
 
     // Load a layout from a filesystem file (uploaded via WLED's /edit page).
-    // The doc is our own arena, never WLED's pinned doc; 8k — the 16x16 file needs >4k.
+    // The doc is our own arena, never WLED's pinned doc (see WCFX_LAYOUT_DOC_BYTES).
     bool loadLayoutFile(const char *path) {
       File f = WLED_FS.open(path, "r");
-      if (!f) { layoutStatus = String(F("error: ")) + path + F(" not found"); return false; }
+      if (!f) { setStatus(PSTR("error: %s not found"), path); return false; }
       StaticJsonDocument<192> filter; fillLayoutFilter(filter);
-      DynamicJsonDocument doc(8192);
+      DynamicJsonDocument doc(WCFX_LAYOUT_DOC_BYTES);
       const DeserializationError err = deserializeJson(doc, f, DeserializationOption::Filter(filter));
       f.close();
-      if (err) { layoutStatus = String(F("error: ")) + err.c_str(); return false; }
+      if (err) { setStatus(PSTR("error: %s"), err.c_str()); return false; }
       return parseLayoutDoc(doc, path);
     }
 
     // Load one of the embedded stock layouts straight from flash.
     bool loadLayoutFlash(PGM_P json, const char *label) {
       StaticJsonDocument<192> filter; fillLayoutFilter(filter);
-      DynamicJsonDocument doc(8192);
+      DynamicJsonDocument doc(WCFX_LAYOUT_DOC_BYTES);
       const DeserializationError err = deserializeJson(doc, FPSTR(json), DeserializationOption::Filter(filter));
-      if (err) { layoutStatus = String(F("error: ")) + err.c_str(); return false; }
+      if (err) { setStatus(PSTR("error: %s"), err.c_str()); return false; }
       return parseLayoutDoc(doc, label);
     }
 
     // Seed the stock layout files if missing (user edits are preserved; delete a
     // stock file — or send {"WordClockFx":{"reseedLayouts":true}} — to restore stock).
-    static void seedLayoutFile(const char *path, PGM_P json, bool force = false) {
-      if (!force && WLED_FS.exists(path)) return;
+    // A PARTIAL write is worse than none: exists() would then return true forever, so the
+    // truncated file is never re-seeded and every boot silently falls back to the embedded
+    // face. Verify the byte count and delete a short write so the next boot retries.
+    bool seedLayoutFile(const char *path, PGM_P json, bool force = false) {
+      if (!force && WLED_FS.exists(path)) return true;
       File f = WLED_FS.open(path, "w");
-      if (f) { f.print(FPSTR(json)); f.close(); }
+      if (!f) { seedFails++; return false; }
+      const size_t want = strlen_P(json);
+      const size_t got  = f.print(FPSTR(json));
+      f.close();
+      if (got != want) { WLED_FS.remove(path); seedFails++; return false; }
+      return true;
     }
     // Force-rewrite every stock file from the embedded copies (updates propagate;
     // in-place edits to STOCK files are replaced — user-named layouts are untouched).
-    static void reseedLayoutFiles() {
+    // Move a no-longer-stock layout file aside. If a .bak from an earlier retire is
+    // already there, this copy is a re-seed of stock (nothing of the user's to keep).
+    void retireLayoutFile(const __FlashStringHelper *path, const __FlashStringHelper *bak) {
+      if (!WLED_FS.exists(path)) return;
+      if (WLED_FS.exists(bak)) { if (!WLED_FS.remove(path)) seedFails++; return; }
+      if (!WLED_FS.rename(path, bak)) seedFails++;
+    }
+    void reseedLayoutFiles() {
+      seedFails = 0;
       for (unsigned i = 0; i < sizeof(WCFX_EMBEDDED)/sizeof(WCFX_EMBEDDED[0]); i++)
         seedLayoutFile(WCFX_EMBEDDED[i].path, WCFX_EMBEDDED[i].json, true);
     }
-    static void seedLayoutFiles() {
+    void seedLayoutFiles() {
+      seedFails = 0;
       // Pre-v1.6.0 file migrations (before seeding, so one firmware-managed copy remains):
       // the old default /wcfx-16x16.json IS the MK1 face — carry user edits to its new name.
+      // A failed rename leaves the user's edits under the OLD name while a stock copy gets
+      // seeded under the new one — their edits look lost but aren't, so say so.
       if (WLED_FS.exists(F("/wcfx-16x16.json")) && !WLED_FS.exists(F("/wcfx-16x16-mk1.json")))
-        WLED_FS.rename(F("/wcfx-16x16.json"), F("/wcfx-16x16-mk1.json"));
+        if (!WLED_FS.rename(F("/wcfx-16x16.json"), F("/wcfx-16x16-mk1.json"))) seedFails++;
       // v1.3.0 kept the custom layout in /wordclock.json; move it into the wcfx- scheme.
       if (WLED_FS.exists(F("/wordclock.json")) && !WLED_FS.exists(F("/wcfx-custom.json")))
-        WLED_FS.rename(F("/wordclock.json"), F("/wcfx-custom.json"));
+        if (!WLED_FS.rename(F("/wordclock.json"), F("/wcfx-custom.json"))) seedFails++;
+      // v1.10.1 merged the MK3 -until/-to pair into /wcfx-16x16-mk3.json (the Connector
+      // setting now picks the phrasing). Park the old copies as .bak: off the Layout
+      // dropdown (it lists *.json only) but any /edit changes survive.
+      retireLayoutFile(F("/wcfx-16x16-mk3-until.json"), F("/wcfx-16x16-mk3-until.json.bak"));
+      retireLayoutFile(F("/wcfx-16x16-mk3-to.json"),    F("/wcfx-16x16-mk3-to.json.bak"));
       for (unsigned i = 0; i < sizeof(WCFX_EMBEDDED)/sizeof(WCFX_EMBEDDED[0]); i++)
         seedLayoutFile(WCFX_EMBEDDED[i].path, WCFX_EMBEDDED[i].json);
     }
 
     // Load the selected layout file, falling back to the embedded default face when
-    // it's missing/invalid. Called from setup(), readFromConfig() and the reloadLayout API.
+    // it's missing/invalid. Only ever called from loop() (via layoutReloadReq) and from
+    // setup() — see the layoutSlot[] declaration for why that matters.
     void applyLayout() {
-      const String path = layoutFile.startsWith("/") ? layoutFile : String('/') + layoutFile;
-      if (!loadLayoutFile(path.c_str())) {
-        const String err = layoutStatus;   // keep the real error for the Info page
+      char path[sizeof(layoutFile) + 1];
+      snprintf(path, sizeof(path), "%s%s", layoutFile[0] == '/' ? "" : "/", layoutFile);
+      if (!loadLayoutFile(path)) {
+        // Keep the real error for the Info page: the fallback load overwrites layoutStatus.
+        char err[sizeof(layoutStatus)];
+        strlcpy(err, layoutStatus, sizeof(err));
         if (!loadLayoutFlash(wcfxFallbackJson(), "built-in fallback")) wcfx_layout = &WCFX_LAYOUT_EMPTY;
-        layoutStatus = err + F(" (using built-in fallback)");
+        setStatus(PSTR("%s (using built-in fallback)"), err);
       }
       wcfx_layoutGen++;                    // effect rebuilds (crossfades) on next frame
     }
 
     // True when any active segment is running the Word Clock FX effect.
     bool effectActive() const {
+      if (wcfxEffectId == WCFX_FX_NONE) return false;   // never registered / add failed
       for (unsigned i = 0; i < strip.getSegmentsNum(); i++) {
         const Segment &s = strip.getSegment(i);
         if (s.isActive() && s.mode == wcfxEffectId) return true;
@@ -778,20 +968,27 @@ class WordClockFxUsermod : public Usermod {
     }
 
     bool fetch() {
-      const bool needPlace = !(useWledLocation && wledLocSet()) && place.length();
+      const bool needPlace = !(useWledLocation && wledLocSet()) && place[0];
       // (Re)geocode only when the place changed, when it was never attempted, or when a
       // prior failure's hourly backoff has elapsed. Without the backoff a typo'd Place
       // would re-hit the geocoding API every RETRY_MS (60s) forever, since a failure
       // leaves geoDone=false and the weather retry loop calls fetch() every minute.
       if (needPlace) {
-        const bool placeChanged = (geoFor != place);
-        if (placeChanged || (!geoDone && (!geoFailed || (long)(millis() - geoNextTry) >= 0)))
+        const bool placeChanged = (strcmp(geoFor, place) != 0);
+        if (placeChanged || (!geoDone && (!geoFailed || (long)(millis() - geoNextTry) >= 0))) {
           geocode();
+          // At most ONE blocking HTTP call per loop() iteration. Each of these owns the
+          // render task for as long as DNS + connect + read take, so running them
+          // back-to-back doubles the freeze. Hand the weather fetch to the fetchSoon
+          // scheduler instead; loop() already gives that path priority.
+          fetchSoon = true; fetchSoonAt = millis() + 500;
+          return geoDone;
+        }
       }
       const float la = useLat(), lo = useLon();
-      if (la == 0.0f && lo == 0.0f) return false; // location not set/unresolved
+      if (la == 0.0f && lo == 0.0f) { wxErr = WXE_NOLOC; return false; } // not set/unresolved
       bool ok = fetchOpenMeteo(la, lo);
-      if (ok) { lastOkMs = millis(); everOk = true; }
+      if (ok) { lastOkMs = millis(); everOk = true; wxErr = WXE_NONE; }
       return ok;
     }
 
@@ -799,14 +996,19 @@ class WordClockFxUsermod : public Usermod {
       WiFiClient client;                     // plain HTTP (Open-Meteo serves the API on :80)
       HTTPClient http;
       char url[224];
-      snprintf(url, sizeof(url),
-        "http://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
-        "&current=temperature_2m,relative_humidity_2m,weather_code,wind_gusts_10m",
-        la, lo);
-      if (!http.begin(client, url)) return false;
-      http.setTimeout(2000);                 // cap how long this blocks loop(); fetches are infrequent + retried
+      // Same path+query as the Info page's "view source" link, from one definition, so a
+      // change to the requested fields can't leave that link describing a different call.
+      // Only the scheme differs, deliberately: this build has TLS disabled, the browser
+      // following that link does not.
+      snprintf_P(url, sizeof(url), PSTR("http://" WCFX_OM_QUERY), la, lo);
+      if (!http.begin(client, url)) { wxErr = WXE_CONNECT; return false; }
+      httpTimeouts(http);                    // cap how long this blocks loop()
       bool ok = false;
-      if (http.GET() == HTTP_CODE_OK) {
+      const int code = http.GET();
+      if (code != HTTP_CODE_OK) {
+        wxErr = (code > 0) ? WXE_HTTP : WXE_CONNECT;   // negative = HTTPC_ERROR_*
+        wxHttpCode = (int16_t)code;
+      } else {
         String payload = http.getString();
         StaticJsonDocument<192> filter;
         filter["current"]["temperature_2m"]      = true;
@@ -814,12 +1016,16 @@ class WordClockFxUsermod : public Usermod {
         filter["current"]["weather_code"]        = true;
         filter["current"]["wind_gusts_10m"]      = true;
         StaticJsonDocument<320> doc;
-        if (!deserializeJson(doc, payload, DeserializationOption::Filter(filter))) {
+        if (deserializeJson(doc, payload, DeserializationOption::Filter(filter))) {
+          wxErr = WXE_JSON;
+        } else {
           JsonObject cur = doc["current"];
           haveHumidity = false; haveWind = false; // clear; only set true if THIS response carries them
           float tC = NAN;
           JsonVariant t = cur["temperature_2m"];
-          if (!t.isNull()) { tC = t.as<float>(); setTempCelsius(tC); ok = true; }
+          // Same sanity gate as the JSON API: a float overflow in the response would
+          // otherwise pin the band to HOT for the whole 30-minute LIVE_TTL.
+          if (!t.isNull() && saneTempC(t.as<float>())) { tC = t.as<float>(); setTempCelsius(tC); ok = true; }
           JsonVariant h = cur["relative_humidity_2m"];
           if (!h.isNull()) { humidity = h.as<float>(); haveHumidity = true; }
           JsonVariant g = cur["wind_gusts_10m"];
@@ -831,6 +1037,7 @@ class WordClockFxUsermod : public Usermod {
             applyStatePreset();
             ok = true;
           }
+          if (!ok) wxErr = WXE_FIELDS;   // parsed, but carried nothing we can use
         }
       }
       http.end();
@@ -843,12 +1050,16 @@ class WordClockFxUsermod : public Usermod {
       if (enabled) {
         wcfxEffectId = strip.addEffect(255, &mode_word_clock_fx, _data_FX_mode_word_clock_fx);
       }
-      wcfx_showPeriod = showPeriod;
+      wcfx_periodMode = periodMode;
+      wcfx_connector  = connector;
       wcfx_showTemp   = showTemp;
       // readFromConfig already ran (pre-seed it falls back to the embedded 16x16);
-      // seed the stock files, then load the selected one for real.
+      // seed the stock files, then load the selected one for real. Clearing the request
+      // afterwards drops the one boot's readFromConfig queued — this load supersedes it,
+      // and skipping it saves a redundant 8 KB parse on every boot.
       seedLayoutFiles();
       applyLayout();
+      layoutReloadReq = false;
     #ifdef WCFX_DEFAULT_TRANSITION_MS
       // Override the boot transition (runs after cfg load), set via build flag in the
       // platformio override, e.g. -D WCFX_DEFAULT_TRANSITION_MS=1800 for 1.8 s.
@@ -868,6 +1079,15 @@ class WordClockFxUsermod : public Usermod {
     }
 
     void loop() override {
+      // Deferred layout work runs here, ahead of the enabled check, so a face selected
+      // while the mod is disabled is still current when it's switched back on. This is
+      // the only place a layout swap happens: UsermodManager::loop() shares a task with
+      // strip.service() and runs before it, so the swap, the deferred free of the
+      // retired word table and the wcfx_layoutGen bump all land outside any render
+      // frame. See the layoutSlot[] declaration for why that matters.
+      if (layoutReseedReq) { layoutReseedReq = false; reseedLayoutFiles(); }
+      if (layoutReloadReq) { layoutReloadReq = false; applyLayout(); }
+
       if (!enabled) return;
       const unsigned long now = millis();
 
@@ -890,18 +1110,36 @@ class WordClockFxUsermod : public Usermod {
       if (!WLED_CONNECTED) return;
 
       // "Update now" request (from the settings button / JSON API).
-      if (forceFetch) { forceFetch = false; lastTryFailed = !fetch(); lastFetch = now; firstFetchDone = true; return; }
+      if (forceFetch) { forceFetch = false; tryFetch(now); return; }
 
       if (!fetchWeather) return;
 
       if (fetchSoon) {                              // shortly after a (re)connect
-        if ((long)(now - fetchSoonAt) >= 0) { fetchSoon = false; lastTryFailed = !fetch(); lastFetch = now; firstFetchDone = true; }
+        if ((long)(now - fetchSoonAt) >= 0) { fetchSoon = false; tryFetch(now); }
       } else if (!firstFetchDone) {                 // fallback if connected() never fired
-        if (now >= 30000) { lastTryFailed = !fetch(); lastFetch = now; firstFetchDone = true; }
+        if ((long)(now - 30000) >= 0) tryFetch(now);
       } else {                                      // periodic; retry sooner after a failure
-        const unsigned long due = lastTryFailed ? RETRY_MS : (unsigned long)fetchMinutes * 60000UL;
-        if (now - lastFetch >= due) { lastTryFailed = !fetch(); lastFetch = now; }
+        if ((long)(now - lastFetch - retryDue()) >= 0) tryFetch(now);
       }
+    }
+
+    // One fetch attempt plus the bookkeeping every caller needs. Was written out four
+    // times; the copies had already started to differ (one forgot firstFetchDone).
+    void tryFetch(unsigned long now) {
+      lastTryFailed  = !fetch();
+      lastFetch      = now;
+      firstFetchDone = true;
+      if (lastTryFailed) { if (failStreak < 4) failStreak++; }
+      else                 failStreak = 0;
+    }
+
+    // How long to wait before the next attempt. After a failure this backs off
+    // 1 -> 2 -> 4 -> 8 -> 16 minutes: a dead DNS server costs ~14 s of frozen LEDs per
+    // attempt, so retrying every minute leaves the clock visibly stuttering roughly a
+    // quarter of the time, while the backed-off worst case is nearer 1.5 %.
+    unsigned long retryDue() const {
+      if (lastTryFailed) return RETRY_MS << failStreak;
+      return (unsigned long)fetchMinutes * 60000UL;
     }
 
     // Light the mapped corner LED while its native WLED button is held. Runs after all
@@ -945,35 +1183,48 @@ class WordClockFxUsermod : public Usermod {
       JsonObject top = root[FPSTR(_name)];
       if (top.isNull()) return;
       float t;
-      if (getJsonValue(top[F("temp")], t)) setTempCelsius(t);
+      if (getJsonValue(top[F("temp")], t) && saneTempC(t)) setTempCelsius(t);
       if (top[F("update")].as<bool>()) forceFetch = true;
       int n;
       if (getJsonValue(top[F("wxtest")], n) && n >= 1 && n < WX_COUNT) pendingTest = (uint8_t)n;
       if (getJsonValue(top[F("ledtest")], n) && n >= 0) { testLed = n; testLedUntil = millis() + 3000; }
-      if (top[F("reloadLayout")].as<bool>()) applyLayout();   // re-read the layout file without reboot
-      if (top[F("reseedLayouts")].as<bool>()) { reseedLayoutFiles(); applyLayout(); }  // restore stock files
+      // Both are deferred to loop(): applying a layout frees the word table a render
+      // frame may be walking, and reseeding writes every stock file to LittleFS — neither
+      // belongs on the async_tcp task with an HTTP response still pending.
+      if (top[F("reloadLayout")].as<bool>()) layoutReloadReq = true;   // re-read the file, no reboot
+      if (top[F("reseedLayouts")].as<bool>()) layoutReseedReq = layoutReloadReq = true;  // restore stock
     }
 
     void addToJsonInfo(JsonObject &root) override {
       JsonObject user = root[F("u")];
       if (user.isNull()) user = root.createNestedObject(F("u"));
-      user.createNestedArray(F("Word Clock FX")).add(F("v" WCFX_VERSION));
+      JsonArray aV = user.createNestedArray(F("Word Clock FX"));
+      aV.add(F("v" WCFX_VERSION));
+      // A failed effect registration otherwise has no symptom at all: the effect just
+      // never appears in the FX list and the minute dots never draw. Say it out loud.
+      if (enabled && wcfxEffectId == WCFX_FX_NONE) aV.add(F(" — effect slot unavailable"));
 
       // Layout row: name as a clickable docs link (Info values render via innerHTML,
       // same mechanism as the weather source link); parse errors show as plain text.
+      // These are char buffers, added from a non-const method so ArduinoJson copies
+      // rather than links them — see the layoutName declaration.
       JsonArray aLay = user.createNestedArray(F("Word Clock layout"));
-      if (layoutStatus.startsWith(F("error"))) {
+      if (strncmp_P(layoutStatus, PSTR("error"), 5) == 0) {
         aLay.add(layoutStatus);
       } else {
-        String v = layoutName.length() ? layoutName : layoutStatus;
-        if (layoutLink.length())
+        String v = layoutName[0] ? layoutName : layoutStatus;
+        if (layoutLink[0])
           v = String(F("<a href=\"")) + layoutLink + F("\" target=\"_blank\">") + v + F("</a>");
         aLay.add(v);
       }
+      // Only appears when something actually went wrong; a healthy device shows no row.
+      if (seedFails)
+        user.createNestedArray(F("Word Clock storage"))
+            .add(F("layout file(s) could not be written — check free filesystem space"));
 
       const bool wx = fetchWeather || everOk;   // also show once a manual fetch has succeeded
       if (!showTemp && !wx) return;
-      char buf[24];
+      char buf[40];   // widest use is "never (<reason>)"
 
       const float shownTemp = tempFahrenheit ? (curTemp * 9.0f / 5.0f + 32.0f) : curTemp;
       snprintf(buf, sizeof(buf), "%.1f", shownTemp);
@@ -1008,16 +1259,18 @@ class WordClockFxUsermod : public Usermod {
         const float la = useLat(), lo = useLon();
         if (la != 0.0f || lo != 0.0f) {
           char link[256];
-          snprintf(link, sizeof(link),
-            "<a href=\"https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
-            "&current=temperature_2m,relative_humidity_2m,weather_code,wind_gusts_10m\""
-            " target=\"_blank\">open-meteo.com</a>",
+          // https here, http in fetchOpenMeteo() — see WCFX_OM_QUERY. This one is opened
+          // by the user's browser, which has TLS; the device build does not.
+          snprintf_P(link, sizeof(link),
+            PSTR("<a href=\"https://" WCFX_OM_QUERY "\" target=\"_blank\">open-meteo.com</a>"),
             la, lo);
           user.createNestedArray(F("Word Clock source")).add(link);
         }
 
         JsonArray aU = user.createNestedArray(F("Word Clock updated"));
-        if (!everOk) aU.add(F("never"));
+        // "never" alone left every failure looking identical; name the reason so a bad
+        // location reads differently from a DNS/HTTP problem or a rejected response.
+        if (!everOk) { snprintf_P(buf, sizeof(buf), PSTR("never (%s)"), errName(wxErr)); aU.add(buf); }
         else {
           const unsigned long s = (millis() - lastOkMs) / 1000UL;
           if (s < 90)        { snprintf(buf, sizeof(buf), "%lus ago", s); aU.add(buf); }
@@ -1029,9 +1282,9 @@ class WordClockFxUsermod : public Usermod {
     void locationInfo(char *buf, size_t n) {
       if (useWledLocation && wledLocSet()) {
         snprintf(buf, n, "%.4f, %.4f (WLED)", latitude, longitude);
-      } else if (place.length()) {
-        if (geoDone)        snprintf(buf, n, "%s (%.4f, %.4f)", place.c_str(), geoLat, geoLon);
-        else if (geoFailed) snprintf(buf, n, "'%s' not found", place.c_str());
+      } else if (place[0]) {
+        if (geoDone)        snprintf(buf, n, "%s (%.4f, %.4f)", place, geoLat, geoLon);
+        else if (geoFailed) snprintf(buf, n, "'%s' not found", place);
         else                snprintf(buf, n, "geocoding...");
       } else if (latOverride != 0.0f || lonOverride != 0.0f) {
         snprintf(buf, n, "%.4f, %.4f", latOverride, lonOverride);
@@ -1045,8 +1298,12 @@ class WordClockFxUsermod : public Usermod {
       // Order here = settings render order: Display, Corner buttons, Weather, Location,
       // Weather->Presets, Temperature words.
       top[FPSTR(_enabled)]     = enabled;
-      top[FPSTR(_showPeriod)]  = showPeriod;
-      top[FPSTR(_layout)]      = layoutFile;   // String -> form "text" descriptor, round-trips
+      top[FPSTR(_periodMode)]  = periodMode;
+      top[FPSTR(_connector)]   = connector;
+      // char[] decays to char*, which ArduinoJson COPIES (a const char* would be linked
+      // by reference instead). Serializes as a JSON string exactly as the String did, so
+      // the settings form still renders it as a text field.
+      top[FPSTR(_layout)]      = layoutFile;
       top[F("cornerLeds")]     = cornerLeds;
       top[F("pressColor")]     = pressColorHex;
       top[F("pressBright")]    = pressBright;
@@ -1070,7 +1327,7 @@ class WordClockFxUsermod : public Usermod {
       top[FPSTR(_heatAbove)]   = heatAbove;
       top[FPSTR(_windAbove)]   = windAbove;
       for (uint8_t i = 0; i < WX_COUNT - WX_CLEAR; i++)
-        top[WCFX_PRESET_KEYS[i]] = preset[WX_CLEAR + i];
+        top[WCFX_WX[i].key] = preset[WX_CLEAR + i];
       top[FPSTR(_showTemp)]    = showTemp;
       top[FPSTR(_fahrenheit)]  = tempFahrenheit;
       top[FPSTR(_thrColdCool)] = thrColdCool;
@@ -1083,7 +1340,18 @@ class WordClockFxUsermod : public Usermod {
       JsonObject top = root[FPSTR(_name)];
       bool configComplete = !top.isNull();
       configComplete &= getJsonValue(top[FPSTR(_enabled)],     enabled);
-      configComplete &= getJsonValue(top[FPSTR(_showPeriod)],  showPeriod);
+      // Pre-v1.10.1 had one showPeriodOfDay bool that lit period words AND AM/PM together;
+      // map it to Words (which still shows AM/PM on faces without words) or Off. A missing
+      // key leaves configComplete false, so WLED rewrites the config in the new shape.
+      if (!getJsonValue(top[FPSTR(_periodMode)], periodMode)) {
+        configComplete = false;
+        if (!top[F("showPeriodOfDay")].isNull())
+          periodMode = top[F("showPeriodOfDay")].as<bool>() ? WCFX_PERIOD_WORDS : WCFX_PERIOD_OFF;
+      }
+      if (periodMode > WCFX_PERIOD_BOTH) periodMode = WCFX_PERIOD_WORDS;
+      const bool haveConnector = getJsonValue(top[FPSTR(_connector)], connector);
+      configComplete &= haveConnector;
+      if (connector > WCFX_CONN_TO) connector = WCFX_CONN_UNTIL;
       // Layout = filename. v1.3.0 stored an int 0/1/2 — migrate (ArduinoJson stringifies
       // stored ints, so the old 1 reads back as "1"); persisted on the next settings save.
       String ls;
@@ -1092,7 +1360,22 @@ class WordClockFxUsermod : public Usermod {
       else if (ls == F("1")) ls = F("wcfx-11x10.json");
       else if (ls == F("2")) ls = F("wcfx-custom.json");           // was /wordclock.json (renamed at boot)
       else if (ls == F("wcfx-16x16.json")) ls = F(WCFX_DEFAULT_LAYOUT_FILE);  // pre-MK3 default
-      if (ls.length()) layoutFile = ls;
+      // Pre-v1.10.1 MK3 pair: the file picked the connector. Carry that choice over once
+      // (only when no connector was saved yet), then point at the merged face.
+      else if (ls == F("wcfx-16x16-mk3-until.json")) ls = F("wcfx-16x16-mk3.json");
+      else if (ls == F("wcfx-16x16-mk3-to.json")) {
+        ls = F("wcfx-16x16-mk3.json");
+        if (!haveConnector) connector = WCFX_CONN_TO;
+      }
+      // Re-read the face only when the selection actually changed. The parse is an 8 KB
+      // DynamicJsonDocument taken while WLED holds its JSON-buffer lock; doing it on every
+      // save meant an unrelated checkbox could, on a double allocation failure, drop the
+      // face to WCFX_LAYOUT_EMPTY (dark until reboot). setup() covers boot; the settings
+      // page's Reload button / {"reloadLayout":true} covers re-reading an edited file.
+      if (ls.length() && ls != layoutFile) {
+        strlcpy(layoutFile, ls.c_str(), sizeof(layoutFile));
+        layoutReloadReq = true;
+      }
       configComplete &= getJsonValue(top[FPSTR(_showTemp)],    showTemp);
       configComplete &= getJsonValue(top[FPSTR(_fahrenheit)],  tempFahrenheit);
       configComplete &= getJsonValue(top[FPSTR(_thrColdCool)], thrColdCool);
@@ -1102,15 +1385,21 @@ class WordClockFxUsermod : public Usermod {
       configComplete &= getJsonValue(top[FPSTR(_fetch)],       fetchWeather);
       configComplete &= getJsonValue(top[FPSTR(_useWled)],     useWledLocation);
       configComplete &= getJsonValue(top[FPSTR(_interval)],    fetchMinutes);
-      configComplete &= getJsonValue(top[FPSTR(_place)],       place);
+      // Seeded from the current value so a config that omits the key leaves it alone,
+      // matching getJsonValue's behaviour for the fields around it.
+      {
+        String ps = place;
+        configComplete &= getJsonValue(top[FPSTR(_place)],     ps);
+        strlcpy(place, ps.c_str(), sizeof(place));
+      }
       configComplete &= getJsonValue(top[FPSTR(_lat)],         latOverride);
       configComplete &= getJsonValue(top[FPSTR(_lon)],         lonOverride);
-      if (geoFor != place) geoDone = false; // place changed -> re-geocode on next fetch
+      if (strcmp(geoFor, place) != 0) geoDone = false; // place changed -> re-geocode next fetch
       configComplete &= getJsonValue(top[FPSTR(_presets)],     weatherPresets);
       configComplete &= getJsonValue(top[FPSTR(_heatAbove)],   heatAbove);
       configComplete &= getJsonValue(top[FPSTR(_windAbove)],   windAbove);
       for (uint8_t i = 0; i < WX_COUNT - WX_CLEAR; i++)
-        configComplete &= getJsonValue(top[WCFX_PRESET_KEYS[i]], preset[WX_CLEAR + i]);
+        configComplete &= getJsonValue(top[WCFX_WX[i].key], preset[WX_CLEAR + i]);
       configComplete &= getJsonValue(top[F("cornerLeds")],     cornerLeds);
       configComplete &= getJsonValue(top[F("cornerColor")],    cornerColorHex);
       configComplete &= getJsonValue(top[FPSTR(_minuteDots)],  minuteDots, true);
@@ -1134,19 +1423,22 @@ class WordClockFxUsermod : public Usermod {
       // Rotate the clockwise corner ring so the dots begin at dotStart.
       if (dotStart > 3) dotStart = 0;
       {
-        static const uint8_t cw[4] = { 0, 1, 3, 2 };   // TL -> TR -> BR -> BL
         uint8_t off = 0;
-        for (uint8_t k = 0; k < 4; k++) if (cw[k] == dotStart) { off = k; break; }
-        for (uint8_t k = 0; k < 4; k++) dotSeq[k] = cw[(off + k) & 3];
+        for (uint8_t k = 0; k < 4; k++) if (WCFX_CORNER_CW[k] == dotStart) { off = k; break; }
+        for (uint8_t k = 0; k < 4; k++) dotSeq[k] = WCFX_CORNER_CW[(off + k) & 3];
       }
-      if (fetchMinutes < 1) fetchMinutes = 1;
+      // Clamp both ends. The upper bound is a full day: at the uint16_t maximum,
+      // fetchMinutes * 60000UL is 3.9e9 ms — inside 32 bits, but close enough to the
+      // millis() wrap that any later widening of the multiplier would overflow silently.
+      if (fetchMinutes < 1)    fetchMinutes = 1;
+      if (fetchMinutes > 1440) fetchMinutes = 1440;
       // Keep the temperature bands monotonic (cold <= cool <= warm) so a bad config
       // can't leave a band unreachable. Raise each cut to the one below it.
       if (thrCoolWarm < thrColdCool) thrCoolWarm = thrColdCool;
       if (thrWarmHot  < thrCoolWarm) thrWarmHot  = thrCoolWarm;
-      wcfx_showPeriod = showPeriod;
+      wcfx_periodMode = periodMode;
+      wcfx_connector  = connector;
       wcfx_showTemp   = showTemp;
-      applyLayout();
       return configComplete;
     }
 
@@ -1193,13 +1485,23 @@ class WordClockFxUsermod : public Usermod {
                 "if(row[2])row[2](tr,cells);t.appendChild(tr);}"
                 "if(anchor&&anchor.parentNode)anchor.parentNode.insertBefore(t,anchor);"
                 "for(ri=0;ri<kill.length;ri++)if(kill[ri].parentNode)kill[ri].parentNode.removeChild(kill[ri]);};"));
+      // wcfxpost(body): POST a {"WordClockFx":{...}} fragment to the JSON API.
+      // wcfxst(html): write into the status card, if it's on the page yet.
+      // wcfxbtn(label,onclick): a <button> in a fresh <td>.
+      // Each of these was previously spelled out at every call site (the fetch three
+      // times, the status-card lookup four); the repetition was most of what made this
+      // function long, and every copy was another chance to unbalance a quote.
+      oappend(F("wcfxpost=function(b){return fetch('/json/state',{method:'POST',"
+                "headers:{'Content-Type':'application/json'},body:'{\"WordClockFx\":'+b+'}'});};"));
+      oappend(F("wcfxst=function(h){var e=document.getElementById('wcfxstat');if(e)e.innerHTML=h;};"));
+      oappend(F("wcfxbtn=function(t,f){var td=document.createElement('td');var b=document.createElement('button');"
+                "b.type='button';b.textContent=t;b.onclick=f;td.appendChild(b);return td;};"));
       // test-cell builders for the tables
-      oappend(F("wcfxwxTest=function(s){return function(tr){var td=document.createElement('td');var b=document.createElement('button');"
-                "b.type='button';b.textContent='Test';b.onclick=function(){fetch('/json/state',{method:'POST',headers:{'Content-Type':'application/json'},"
-                "body:'{\"WordClockFx\":{\"wxtest\":'+s+'}}'});};td.appendChild(b);tr.appendChild(td);};};"));
-      oappend(F("wcfxledTest=function(tr,cells){var td=document.createElement('td');var b=document.createElement('button');b.type='button';b.textContent='Test';"
-                "var cell=cells[1];b.onclick=function(){var ip=cell.querySelector(\"input:not([type='hidden'])\");var v=ip?ip.value:'';if(v==='')return;"
-                "fetch('/json/state',{method:'POST',headers:{'Content-Type':'application/json'},body:'{\"WordClockFx\":{\"ledtest\":'+v+'}}'});};td.appendChild(b);tr.appendChild(td);};"));
+      oappend(F("wcfxwxTest=function(s){return function(tr){tr.appendChild(wcfxbtn('Test',function(){"
+                "wcfxpost('{\"wxtest\":'+s+'}');}));};};"));
+      oappend(F("wcfxledTest=function(tr,cells){var cell=cells[1];tr.appendChild(wcfxbtn('Test',function(){"
+                "var ip=cell.querySelector(\"input:not([type='hidden'])\");var v=ip?ip.value:'';if(v==='')return;"
+                "wcfxpost('{\"ledtest\":'+v+'}');}));};"));
       // Version badge in the usermod's <h3> heading (WCFX_VERSION via literal concat,
       // so it can never drift). Anchor: first field -> enclosing div.sec -> its h3.
       oappend(F("(function(){var a=d.getElementsByName('WordClockFx:enabled');if(!a.length)return;"
@@ -1212,8 +1514,8 @@ class WordClockFxUsermod : public Usermod {
                 "wcfxsec('fetchWeather','Weather');wcfxsec('useWledLocation','Location');"
                 "wcfxsec('weatherPresets','Weather \\u2192 Presets');"));
       // Labels for the non-tabled fields (tabled fields are labelled by their table rows).
-      oappend(F("wcfxlbl('enabled','Enabled');wcfxlbl('showPeriodOfDay','Period of day');"
-                "wcfxlbl('layout','Layout');"
+      oappend(F("wcfxlbl('enabled','Enabled');wcfxlbl('periodMode','Period of day');"
+                "wcfxlbl('connector','Connector');wcfxlbl('layout','Layout');"
                 "wcfxlbl('fetchWeather','Fetch weather');wcfxlbl('fetchMinutes','Every (min)');"
                 "wcfxlbl('weatherPresets','Enable presets');wcfxlbl('heatAbove','Heat above (\\u00B0C)');"
                 "wcfxlbl('windAbove','Wind gust above (km/h)');"
@@ -1234,9 +1536,11 @@ class WordClockFxUsermod : public Usermod {
           if (!fn.startsWith(F("wcfx-")) || !fn.endsWith(F(".json"))) continue;
           StaticJsonDocument<64>  filter; filter["name"] = true; filter["link"] = true;
           StaticJsonDocument<384> doc;    // local docs: no WLED JSON-buffer lock needed
-          deserializeJson(doc, f, DeserializationOption::Filter(filter));
-          const String nm = doc["name"] | fn.c_str();   // no name -> show the filename
-          const String lk = doc["link"] | "";
+          const DeserializationError e = deserializeJson(doc, f, DeserializationOption::Filter(filter));
+          // A file that won't parse can't be a working face. Labelling it beats listing
+          // it under its bare filename, which reads exactly like a healthy entry.
+          const String nm = e ? (fn + F(" (bad JSON)")) : String(doc["name"] | fn.c_str());
+          const String lk = e ? String() : String(doc["link"] | "");
           if (fn == layoutFile) selSeen = true;
           cnt++;
           oappend(wcfxJsEntry(fn, nm, lk).c_str());
@@ -1244,8 +1548,8 @@ class WordClockFxUsermod : public Usermod {
         dir.close();
         // Keep a vanished selection visible so saving doesn't silently snap to the
         // first option and rewrite the config.
-        if (!selSeen && layoutFile.length())
-          oappend(wcfxJsEntry(layoutFile, layoutFile + F(" (missing)"), "").c_str());
+        if (!selSeen && layoutFile[0])
+          oappend(wcfxJsEntry(layoutFile, String(layoutFile) + F(" (missing)"), "").c_str());
       }
       oappend(F("];L.sort(function(a,b){return a[1]<b[1]?-1:a[1]>b[1]?1:0;});"
                 "var dd=addDropdown('WordClockFx','layout');if(!dd)return;var m={};"
@@ -1280,10 +1584,22 @@ class WordClockFxUsermod : public Usermod {
                 "['Manual temp (\\u00B0C)',['manualTemp']]]);"));
       oappend(F("wcfxtbl(['Setting','Value'],[['Use WLED location',['useWledLocation']],"
                 "['Place (city/ZIP)',['place']],['Latitude',['latitude']],['Longitude',['longitude']]]);"));
-      oappend(F("(function(){var ps=[['Clear','presetClear',1],['Clouds','presetClouds',2],['Fog','presetFog',3],"
-                "['Drizzle','presetDrizzle',4],['Rain','presetRain',5],['Snow','presetSnow',6],['Thunder','presetThunder',7],"
-                "['Ice','presetIce',8],['Hail','presetHail',9],['Heat','presetHeat',10],['Wind','presetWind',11],['Severe','presetSevere',12]];"
-                "var rows=[];for(var i=0;i<ps.length;i++)rows.push([ps[i][0],[ps[i][1]],wcfxwxTest(ps[i][2])]);"
+      // The weather states come from WCFX_WX (the one C++ table), not a JS literal: the
+      // key list and the labels used to be written out here AND again for the dropdown
+      // population below, so a new state meant four edits that could disagree. Emitted as
+      // ["key","name"] pairs, title-cased in JS for display.
+      oappend(F("wcfxWX=["));
+      for (uint8_t i = 0; i < WX_COUNT - WX_CLEAR; i++) {
+        oappend(F("[\""));
+        oappend(WCFX_WX[i].key);
+        oappend(F("\",\""));
+        oappend(WCFX_WX[i].name);
+        oappend(F("\"],"));
+      }
+      oappend(F("];"));
+      oappend(F("wcfxCap=function(s){return s.charAt(0).toUpperCase()+s.slice(1);};"));
+      oappend(F("(function(){var rows=[];for(var i=0;i<wcfxWX.length;i++)"
+                "rows.push([wcfxCap(wcfxWX[i][1]),[wcfxWX[i][0]],wcfxwxTest(i+1)]);"
                 "wcfxtbl(['Weather','Preset','Test'],rows);})();"));
       // Corner section: one row per feature (press feedback / minute dots), each with its
       // own colour + brightness, then the per-corner button/LED mapping. The empty field name
@@ -1302,21 +1618,45 @@ class WordClockFxUsermod : public Usermod {
                 "for(i=0;i<a.length;i++)if(a[i].type!=='hidden')c=a[i];"
                 "if(!b||!c)return;var u=function(){c.style.opacity=b.checked?'.4':'';};"
                 "b.addEventListener('change',u);u();})();"));
+      // One corner-name list for both the 'Dots start at' dropdown and the mapping table
+      // (they're indexed the same way: cbBtn/cbLed are stored in this reading order).
+      oappend(F("wcfxCR=['Top-Left','Top-Right','Bottom-Left','Bottom-Right'];"));
       oappend(F("(function(){var dd=addDropdown('WordClockFx','dotStart');if(!dd)return;"
-                "var o=['Top-Left','Top-Right','Bottom-Left','Bottom-Right'];"
-                "for(var i=0;i<4;i++)addOption(dd,o[i],i);})();"));
-      oappend(F("(function(){var cr=[['Top-Left',0],['Top-Right',1],['Bottom-Left',2],['Bottom-Right',3]];"
-                "var rows=[];for(var i=0;i<cr.length;i++)rows.push([cr[i][0],['cbBtn'+cr[i][1],'cbLed'+cr[i][1]],wcfxledTest]);"
+                "for(var i=0;i<4;i++)addOption(dd,wcfxCR[i],i);})();"));
+      // Option values are the WcfxPeriodMode / WcfxConnector enum values.
+      oappend(F("(function(){var dd=addDropdown('WordClockFx','periodMode');if(!dd)return;"
+                "var o=['Off','Words','AM/PM','Both'];for(var i=0;i<4;i++)addOption(dd,o[i],i);})();"
+                "(function(){var dd=addDropdown('WordClockFx','connector');if(!dd)return;"
+                "addOption(dd,'Until',0);addOption(dd,'To',1);})();"));
+      oappend(F("(function(){var rows=[];for(var i=0;i<wcfxCR.length;i++)"
+                "rows.push([wcfxCR[i],['cbBtn'+i,'cbLed'+i],wcfxledTest]);"
                 "wcfxtbl(['Corner','Button','LED','Test'],rows);})();"));
       // ---- field help (after tables so it lands inside the value cells) --------
-      oappend(F("addInfo('WordClockFx:enabled', 1, \"<i class='wcfxi'>reboot to apply</i>\");"));
-      oappend(F("addInfo('WordClockFx:showPeriodOfDay', 1, \"<i class='wcfxi'>lights IN THE MORNING/AFTERNOON/EVENING, AT NIGHT</i>\");"));
-      oappend(F("addInfo('WordClockFx:useWledLocation', 1, \"<i class='wcfxi'>else use Place / lat-lon</i>\");"));
-      oappend(F("addInfo('WordClockFx:place', 1, \"<i class='wcfxi'>city or ZIP</i>\");"));
-      oappend(F("addInfo('WordClockFx:longitude', 1, \"<i class='wcfxi'><a href='https://www.latlong.net' target='_blank'>find lat/lon</a></i>\");"));
-      oappend(F("addInfo('WordClockFx:layout', 1, \"<i class='wcfxi'>add faces: upload wcfx-*.json via /edit; delete a stock file to restore it; position via the segment's 2D bounds</i>\");"));
-      oappend(F("addInfo('WordClockFx:dotStart', 1, \"<i class='wcfxi'>dots fill clockwise from this corner; 5-minute layouts only</i>\");"));
-      oappend(F("addInfo('WordClockFx:dotUseFx', 1, \"<i class='wcfxi'>match the clock face</i>\");"));
+      // One [field, html] table instead of eight near-identical addInfo calls, each of
+      // which repeated the <i class='wcfxi'> wrapper.
+      oappend(F("(function(){var H=["
+                "['enabled','reboot to apply'],"
+                "['periodMode','Words = IN THE MORNING/AFTERNOON/EVENING, AT NIGHT; "
+                "Words or AM/PM falls back to the other on faces without it'],"
+                "['connector','TEN MINUTES UNTIL / TO EIGHT; faces with only one connector use it'],"
+                "['useWledLocation','else use Place / lat-lon'],"
+                "['place','city or ZIP'],"
+                "['longitude','<a href=\\'https://www.latlong.net\\' target=\\'_blank\\'>find lat/lon</a>'],"
+                "['dotStart','dots fill clockwise from this corner; 5-minute layouts only'],"
+                "['dotUseFx','match the clock face']];"
+                "for(var i=0;i<H.length;i++)addInfo('WordClockFx:'+H[i][0],1,"
+                "\"<i class='wcfxi'>\"+H[i][1]+\"</i>\");})();"));
+      // The Layout row carries a Reload button as well as its help text. Saving the
+      // settings no longer re-reads the layout file (it only reloads when the selection
+      // changes), so this is now the way to pick up an edit made through /edit.
+      oappend(F("wcfxreload=function(){var b=document.getElementById('wcfxrl');if(b)b.textContent='...';"
+                "wcfxpost('{\"reloadLayout\":true}').then(function(){"
+                "if(b)b.textContent='Reloaded';setTimeout(function(){if(b)b.textContent='Reload';},1500);"
+                "}).catch(function(){if(b)b.textContent='Failed';});};"));
+      oappend(F("addInfo('WordClockFx:layout', 1, \"&nbsp;<button type='button' id='wcfxrl' "
+                "onclick='wcfxreload()'>Reload</button>"
+                "<i class='wcfxi'>re-read the selected file; upload faces as wcfx-*.json via /edit, "
+                "delete a stock file to restore it, position via the segment's 2D bounds</i>\");"));
 
       // ---- live status panel + "Update now" -----------------------------------
       oappend(F("addInfo('WordClockFx:fetchWeather', 1, \"<div id='wcfxstat'>loading current weather...</div>"
@@ -1329,24 +1669,25 @@ class WordClockFxUsermod : public Usermod {
                 "for(var n=c.nextSibling;n;n=n.nextSibling){if(n.nodeName==='BR'){n.parentNode.removeChild(n);break;}}})();"));
       oappend(F("wcfxrefresh=function(){fetch('/json/info').then(function(r){return r.json();}).then(function(j){"
                 "var u=(j&&j.u)||{};function g(k){var a=u[k];return a?(Array.isArray(a)?a.join(''):a):'-';}"
-                "var e=document.getElementById('wcfxstat');if(!e)return;var src=g('Word Clock source');"
-                "e.innerHTML='&#127777;&#65039; '+g('Word Clock temperature')+' &nbsp; &#128167; '+g('Word Clock humidity')+"
+                "var src=g('Word Clock source');"
+                "wcfxst('&#127777;&#65039; '+g('Word Clock temperature')+' &nbsp; &#128167; '+g('Word Clock humidity')+"
                 "' &nbsp; &#128168; '+g('Word Clock wind gust')+"
                 "' &nbsp; '+g('Word Clock condition')+'<br>&#128205; '+g('Word Clock location')+"
-                "' &nbsp; &#128260; '+g('Word Clock updated');"
+                "' &nbsp; &#128260; '+g('Word Clock updated'));"
                 "var sp=document.getElementById('wcfxsrc');if(sp){var hm=(src!=='-')?src.match(/href=\"([^\"]+)\"/):null;"
                 "sp.innerHTML=hm?(' &middot; <a href=\"'+hm[1]+'\" target=\"_blank\">view source</a>'):'';}"
-                "}).catch(function(){"
-                "var e=document.getElementById('wcfxstat');if(e)e.innerHTML='(status unavailable)';});};"));
-      oappend(F("wcfxupd=function(){var e=document.getElementById('wcfxstat');if(e)e.innerHTML='Updating...';"
-                "fetch('/json/state',{method:'POST',headers:{'Content-Type':'application/json'},body:'{\"WordClockFx\":{\"update\":true}}'})"
-                ".then(function(){setTimeout(wcfxrefresh,3000);setTimeout(wcfxrefresh,7000);}).catch(function(){var e=document.getElementById('wcfxstat');if(e)e.innerHTML='request failed';});};"));
+                "}).catch(function(){wcfxst('(status unavailable)');});};"));
+      oappend(F("wcfxupd=function(){wcfxst('Updating...');wcfxpost('{\"update\":true}')"
+                ".then(function(){setTimeout(wcfxrefresh,3000);setTimeout(wcfxrefresh,7000);})"
+                ".catch(function(){wcfxst('request failed');});};"));
       oappend(F("addInfo('WordClockFx:fetchMinutes', 1, \"&nbsp;<button type='button' onclick='wcfxupd()'>Update now</button>\");"));
       oappend(F("setTimeout(wcfxrefresh,300);"));
 
       // ---- per-state preset dropdowns (populated from /presets.json) -----------
-      oappend(F("(function(){function f(j){var ks=['presetClear','presetClouds','presetFog','presetDrizzle','presetRain','presetSnow','presetThunder','presetIce','presetHail','presetHeat','presetWind','presetSevere'];"
-                "for(var i=0;i<ks.length;i++){var dd=addDropdown('WordClockFx',ks[i]);if(!dd)continue;addOption(dd,'None',0);"
+      // Keys come from wcfxWX (emitted above from the C++ table), not a second literal list.
+      oappend(F("(function(){function f(j){"
+                "for(var i=0;i<wcfxWX.length;i++){var dd=addDropdown('WordClockFx',wcfxWX[i][0]);"
+                "if(!dd)continue;addOption(dd,'None',0);"
                 "for(var p of Object.entries(j)){if(p[0]==='0')continue;var n=(p[1]&&p[1].n)?p[1].n:('Preset '+p[0]);addOption(dd,p[0]+': '+n,p[0]);}}}"
                 "fetch('/presets.json').then(function(r){return r.json();}).then(f).catch(function(){});})();"));
 
@@ -1359,7 +1700,8 @@ class WordClockFxUsermod : public Usermod {
 
 const char WordClockFxUsermod::_name[]        PROGMEM = "WordClockFx";
 const char WordClockFxUsermod::_enabled[]     PROGMEM = "enabled";
-const char WordClockFxUsermod::_showPeriod[]  PROGMEM = "showPeriodOfDay";
+const char WordClockFxUsermod::_periodMode[]  PROGMEM = "periodMode";
+const char WordClockFxUsermod::_connector[]   PROGMEM = "connector";
 const char WordClockFxUsermod::_layout[]      PROGMEM = "layout";
 const char WordClockFxUsermod::_minuteDots[]  PROGMEM = "minuteDots";
 const char WordClockFxUsermod::_showTemp[]    PROGMEM = "showTemperature";
@@ -1377,7 +1719,7 @@ const char WordClockFxUsermod::_lon[]         PROGMEM = "longitude";
 const char WordClockFxUsermod::_presets[]     PROGMEM = "weatherPresets";
 const char WordClockFxUsermod::_heatAbove[]   PROGMEM = "heatAbove";
 const char WordClockFxUsermod::_windAbove[]   PROGMEM = "windAbove";
-// Per-state preset keys live in WCFX_PRESET_KEYS[] (file scope, near the WxState enum).
+// Per-state preset keys live in WCFX_WX[] (file scope, near the WxState enum).
 
 static WordClockFxUsermod usermod_word_clock_fx;
 REGISTER_USERMOD(usermod_word_clock_fx);
