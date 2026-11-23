@@ -524,7 +524,6 @@
         ]
     },
     "121": {
-        "bri": 255,
         "bs": 0,
         "mainseg": 0,
         "n": "IMG Cat Black",
@@ -736,7 +735,6 @@
         "transition": 18
     },
     "122": {
-        "bri": 255,
         "bs": 0,
         "mainseg": 0,
         "n": "IMG Cat Nyan",
