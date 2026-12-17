@@ -10,7 +10,7 @@
 /*
  * Word Clock FX - RGBW matrix word clock as a WLED Effect (English, selectable layouts).
  *
- * Version : 1.10.3
+ * Version : 1.10.4
  * Updated : 2026-12-17
  * Author  : Austin St. Aubin <austinsaintaubin@gmail.com>
  * Note    : Developed with AI assistance; validated by building against WLED.
@@ -41,7 +41,7 @@
  * Temperature can also be pushed via the JSON API ({"WordClockFx":{"temp":N}}).
  */
 
-#define WCFX_VERSION "1.10.3"   // usermod_word_clock_fx
+#define WCFX_VERSION "1.10.4"   // usermod_word_clock_fx
 
 // ---- Layouts --------------------------------------------------------------------
 // A layout = grid dimensions + grammar style + a role-tagged word table. A word is a
@@ -1461,7 +1461,11 @@ class WordClockFxUsermod : public Usermod {
                 "+'.wcfxi{font-size:11px;opacity:.6;font-style:normal;margin-left:4px}'"
                 "+'.wcfxlnk{margin-left:8px;font-size:13px;color:#4aa3ff;text-decoration:none}'"
                 "+'.wcfxlnk:hover{text-decoration:underline}'"
-                "+'#wcfxgrid{font-family:monospace;letter-spacing:.8em;line-height:1.45;display:inline-block;white-space:pre}'"
+                "+'.wcfxsub{display:block;font-size:11px;line-height:1.4;opacity:.6;margin:4px 14px 2px}'"
+                // Block-level so the next field's label can't flow up beside the grid, but
+                // fit-content keeps it shrink-wrapped and centred like the old inline-block.
+                // (Not display:table — that drops the whitespace-only '\n' row breaks.)
+                "+'#wcfxgrid{font-family:monospace;letter-spacing:.8em;line-height:1.45;display:block;width:fit-content;margin:6px auto 12px;white-space:pre}'"
                 "+'#wcfxgrid .d{opacity:.3}'"
                 ";document.head.appendChild(s);})();"));
 
@@ -1559,12 +1563,17 @@ class WordClockFxUsermod : public Usermod {
                 "var a=document.createElement('a');a.id='wcfxlink';a.target='_blank';"
                 "a.className='wcfxlnk';"
                 "dd.parentNode.insertBefore(a,dd.nextSibling);"
-                // letter-grid preview: fetch the selected file, dim filler letters
-                // (cells no word covers); hidden when the file has no "letters" array.
+                // Below the row (after its <br>): a one-line hint, then the letter-grid
+                // preview — fetch the selected file, dim filler letters (cells no word
+                // covers); hidden when the file has no "letters" array.
+                "var h=document.createElement('span');h.className='wcfxsub';"
+                "h.textContent='Upload wcfx-*.json via /edit \\u00B7 delete a stock face to restore it \\u00B7 "
+                "position via 2D bounds';"
                 "var g=document.createElement('pre');g.id='wcfxgrid';g.className='wcfxcard';"
                 "g.style.display='none';var nb=dd.nextSibling;"
                 "while(nb&&nb.nodeName!=='BR')nb=nb.nextSibling;"
-                "dd.parentNode.insertBefore(g,nb?nb.nextSibling:null);"
+                "dd.parentNode.insertBefore(h,nb?nb.nextSibling:null);"
+                "dd.parentNode.insertBefore(g,h.nextSibling);"
                 "var u=function(){var e=m[dd.value]||['',''];"
                 "a.style.display=e[1]?'':'none';a.href=e[1];a.textContent=e[0]+' \\u2197';"
                 "fetch('/'+dd.value).then(function(r){return r.json();}).then(function(j){"
@@ -1637,9 +1646,8 @@ class WordClockFxUsermod : public Usermod {
       // which repeated the <i class='wcfxi'> wrapper.
       oappend(F("(function(){var H=["
                 "['enabled','reboot to apply'],"
-                "['periodMode','Words = IN THE MORNING/AFTERNOON/EVENING, AT NIGHT; "
-                "Words or AM/PM falls back to the other on faces without it'],"
-                "['connector','TEN MINUTES UNTIL / TO EIGHT; faces with only one connector use it'],"
+                "['periodMode','Words = IN THE MORNING\\u2026; falls back if the face lacks it'],"
+                "['connector','\\u2026 UNTIL EIGHT or \\u2026 TO EIGHT'],"
                 "['useWledLocation','else use Place / lat-lon'],"
                 "['place','city or ZIP'],"
                 "['longitude','<a href=\\'https://www.latlong.net\\' target=\\'_blank\\'>find lat/lon</a>'],"
@@ -1647,17 +1655,15 @@ class WordClockFxUsermod : public Usermod {
                 "['dotUseFx','match the clock face']];"
                 "for(var i=0;i<H.length;i++)addInfo('WordClockFx:'+H[i][0],1,"
                 "\"<i class='wcfxi'>\"+H[i][1]+\"</i>\");})();"));
-      // The Layout row carries a Reload button as well as its help text. Saving the
-      // settings no longer re-reads the layout file (it only reloads when the selection
-      // changes), so this is now the way to pick up an edit made through /edit.
+      // The Layout row carries a Reload button. Saving the settings re-reads the layout file
+      // only when the selection changes, so this is the way to pick up an edit made through
+      // /edit. addInfo() inserts right after the dropdown, so it lands before the docs link.
       oappend(F("wcfxreload=function(){var b=document.getElementById('wcfxrl');if(b)b.textContent='...';"
                 "wcfxpost('{\"reloadLayout\":true}').then(function(){"
                 "if(b)b.textContent='Reloaded';setTimeout(function(){if(b)b.textContent='Reload';},1500);"
                 "}).catch(function(){if(b)b.textContent='Failed';});};"));
       oappend(F("addInfo('WordClockFx:layout', 1, \"&nbsp;<button type='button' id='wcfxrl' "
-                "onclick='wcfxreload()'>Reload</button>"
-                "<i class='wcfxi'>re-read the selected file; upload faces as wcfx-*.json via /edit, "
-                "delete a stock file to restore it, position via the segment's 2D bounds</i>\");"));
+                "onclick='wcfxreload()'>Reload</button>\");"));
 
       // ---- live status panel + "Update now" -----------------------------------
       oappend(F("addInfo('WordClockFx:fetchWeather', 1, \"<div id='wcfxstat'>loading current weather...</div>"
