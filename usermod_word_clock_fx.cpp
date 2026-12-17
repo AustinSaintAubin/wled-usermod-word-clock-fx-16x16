@@ -10,8 +10,8 @@
 /*
  * Word Clock FX - RGBW matrix word clock as a WLED Effect (English, selectable layouts).
  *
- * Version : 1.10.2
- * Updated : 2026-11-22
+ * Version : 1.10.3
+ * Updated : 2026-12-17
  * Author  : Austin St. Aubin <austinsaintaubin@gmail.com>
  * Note    : Developed with AI assistance; validated by building against WLED.
  *
@@ -41,7 +41,7 @@
  * Temperature can also be pushed via the JSON API ({"WordClockFx":{"temp":N}}).
  */
 
-#define WCFX_VERSION "1.10.2"   // usermod_word_clock_fx
+#define WCFX_VERSION "1.10.3"   // usermod_word_clock_fx
 
 // ---- Layouts --------------------------------------------------------------------
 // A layout = grid dimensions + grammar style + a role-tagged word table. A word is a
@@ -1298,12 +1298,13 @@ class WordClockFxUsermod : public Usermod {
       // Order here = settings render order: Display, Corner buttons, Weather, Location,
       // Weather->Presets, Temperature words.
       top[FPSTR(_enabled)]     = enabled;
-      top[FPSTR(_periodMode)]  = periodMode;
-      top[FPSTR(_connector)]   = connector;
+      // Layout first: Period of day and Connector depend on what the chosen face prints.
       // char[] decays to char*, which ArduinoJson COPIES (a const char* would be linked
       // by reference instead). Serializes as a JSON string exactly as the String did, so
       // the settings form still renders it as a text field.
       top[FPSTR(_layout)]      = layoutFile;
+      top[FPSTR(_periodMode)]  = periodMode;
+      top[FPSTR(_connector)]   = connector;
       top[F("cornerLeds")]     = cornerLeds;
       top[F("pressColor")]     = pressColorHex;
       top[F("pressBright")]    = pressBright;

@@ -188,7 +188,7 @@ default `USERMOD_ID_UNSPECIFIED`.) See the WLED docs:
    custom_usermods = https://github.com/AustinSaintAubin/wled-usermod-word-clock-fx-16x16.git#main
    ```
    PlatformIO fetches it automatically — no manual copy and no git submodule needed. The `wled-`
-   library name is auto-recognized as a usermod. Pin a release with `#v1.10.2` instead of `#main`
+   library name is auto-recognized as a usermod. Pin a release with `#v1.10.3` instead of `#main`
    if you prefer a fixed version. For local development you can instead point at a checkout:
    `custom_usermods = symlink:///absolute/path/to/wled-usermod-word-clock-fx-16x16`.
 3. Build & flash for your ESP32 (Wemos Lolin32).
@@ -219,15 +219,14 @@ An example preset set [`examples/wled_presets.example.json`](examples/wled_prese
    - Minute-to-minute changes **crossfade** using the WLED **Transition** time (the
      "Transition: x.x s" control), so words fade in/out instead of snapping. Set the
      transition to 0 for instant changes.
-4. Usermod settings: `enabled` (registers the effect; reboot to apply),
-   `Period of day` (`periodMode`: **Off**, **Words** — IN THE MORNING/AFTERNOON/EVENING,
+4. Usermod settings: `enabled` (registers the effect; reboot to apply), the `Layout`
+   selector (see [Layouts](#layouts) below), `Period of day` (`periodMode`: **Off**, **Words** — IN THE MORNING/AFTERNOON/EVENING,
    AT NIGHT — **AM/PM**, or **Both**; default Words. Words or AM/PM alone falls back to
    the other on a face that lacks it, so the 11×10 shows AM/PM under Words. Both suits
    faces where AM/PM sits apart from the period words; on MK3 the AM/PM tiles print before
    MORNING/AFTERNOON/EVENING, so it reads "IN THE PM EVENING"),
    `Connector` (`connector`: **Until** or **To** for the "to the hour" half; default Until;
-   a face that prints only one uses it), the `Layout` selector below, and the temperature
-   options. Upgrading from a version with the old `showPeriodOfDay` checkbox maps on → Words
+   a face that prints only one uses it), and the temperature options. Upgrading from a version with the old `showPeriodOfDay` checkbox maps on → Words
    and off → Off.
 
 ### Layouts
